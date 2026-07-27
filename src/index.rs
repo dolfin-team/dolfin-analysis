@@ -104,6 +104,17 @@ impl FileSymbols {
                 // Unit declarations feed a separate project-wide unit registry
                 // (see `crate::units`), not the concept/property symbol map.
                 Declaration::Unit(u) => fs.units.push(u.clone()),
+                // A mapping contributes no symbol to this index, by design.
+                // It declares no name of its own, and its `?var`s are scoped
+                // to their own mapping (spec §4) — indexing them here would
+                // publish them workspace-wide and make two mappings that each
+                // bind `?id` resolve to one another. Their (mapping-scoped)
+                // lookup lives in `references::mapping_var_references`. The
+                // concept/property names its `to:` templates *use* are
+                // references, not declarations: they are resolved by
+                // `resolve::resolve_mapping` and checked by
+                // `validate::validate_mappings`.
+                Declaration::Mapping(_) => {}
             }
         }
         fs

@@ -6,7 +6,11 @@
 //! The resulting `ResolvedFile` is consumed by [`crate::validate`] and
 //! [`crate::types`] to produce diagnostics.
 
-use rowl::{Declaration, FactDef, HasDeclaration, OntologyFile, TypeRef, error::Span};
+use rowl::{
+    Declaration, FactDef, HasDeclaration, OntologyFile, TypeRef,
+    ast::{MappingAssertion, MappingDef, MappingValue},
+    error::Span,
+};
 
 use crate::index::SymbolIndex;
 
@@ -73,6 +77,11 @@ pub fn resolve_file(file: &OntologyFile, index: &SymbolIndex) -> ResolvedFile {
             Declaration::Fact(f) => resolve_fact(f, index, &mut result),
             Declaration::Query(_) => {}
             Declaration::Unit(_) => {}
+            // A `to:` template's types resolve exactly like a hand-written
+            // fact's (spec benefit #2). Property names are checked by
+            // `validate::validate_mappings`, mirroring facts, which resolve
+            // types here and properties there.
+            Declaration::Mapping(m) => resolve_mapping(m, index, &mut result),
         }
     }
 
@@ -90,6 +99,56 @@ fn resolve_fact(f: &FactDef, index: &SymbolIndex, out: &mut ResolvedFile) {
     }
 }
 
+/// Resolve every type name a mapping's `to:` templates instantiate — the types
+/// after `a`, plus any `a <Type>` hint inside an anonymous block.
+fn resolve_mapping(m: &MappingDef, index: &SymbolIndex, out: &mut ResolvedFile) {
+    for template in &m.templates {
+        for type_qn in &template.types {
+            let type_ref = TypeRef::Named { name: type_qn.clone(), span: type_qn.span };
+            resolve_type_ref(&type_ref, index, out);
+        }
+        resolve_mapping_assertions(&template.assertions, index, out);
+    }
+}
+
+fn resolve_mapping_assertions(
+    assertions: &[MappingAssertion],
+    index: &SymbolIndex,
+    out: &mut ResolvedFile,
+) {
+    for assertion in assertions {
+        match assertion {
+            MappingAssertion::TypeHint { type_ref, .. } => {
+                let named = TypeRef::Named { name: type_ref.clone(), span: type_ref.span };
+                resolve_type_ref(&named, index, out);
+            }
+            MappingAssertion::Property { values, .. } => {
+                for value in values {
+                    resolve_mapping_value(value, index, out);
+                }
+            }
+            MappingAssertion::Inverse { value, .. } => resolve_mapping_value(value, index, out),
+        }
+    }
+}
+
+fn resolve_mapping_value(value: &MappingValue, index: &SymbolIndex, out: &mut ResolvedFile) {
+    match value {
+        MappingValue::Block { type_hint, assertions, .. } => {
+            if let Some(hint) = type_hint {
+                let named = TypeRef::Named { name: hint.clone(), span: hint.span };
+                resolve_type_ref(&named, index, out);
+            }
+            resolve_mapping_assertions(assertions, index, out);
+        }
+        // Literals, `?var` holes, templated IRIs and `case` tables name no type.
+        MappingValue::Static { .. }
+        | MappingValue::Var { .. }
+        | MappingValue::Template { .. }
+        | MappingValue::Case { .. } => {}
+    }
+}
+
 fn resolve_type_ref(type_ref: &TypeRef, index: &SymbolIndex, out: &mut ResolvedFile) {
     if let TypeRef::Union { members, .. } = type_ref {
         for m in members {
@@ -104,6 +163,9 @@ fn resolve_type_ref(type_ref: &TypeRef, index: &SymbolIndex, out: &mut ResolvedF
 
     // External URI-prefix reference (e.g. `ee:Truc` where `ee` maps to an IRI) —
     // mark as resolved immediately; the type lives outside this package.
+    // Deliberate and language-wide (mapping `a transit:Stop` included): no
+    // vocabulary is loaded or fetched. See specs/csv-mapping-spec.md §5.1 and
+    // CSV-Plan.md §4 C4 for the decision and when to revisit it.
     if name.is_prefixed {
         out.refs.push(ResolvedRef {
             name: name.full(),

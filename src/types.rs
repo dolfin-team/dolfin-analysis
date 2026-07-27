@@ -54,6 +54,12 @@ pub fn check_types(file: &OntologyFile, index: &SymbolIndex) -> Vec<Diagnostic> 
             Declaration::Fact(_) => {}
             Declaration::Query(_) => {}
             Declaration::Unit(_) => {}
+            // Nothing to do, for the same reason `Fact` above does nothing:
+            // every check in this module is about *declarations* (a `sub`
+            // parent, a property domain, a declared cardinality range), and a
+            // mapping declares no type. Its `to:` templates are instance data;
+            // their names are checked by `validate::validate_mappings`.
+            Declaration::Mapping(_) => {}
         }
     }
 

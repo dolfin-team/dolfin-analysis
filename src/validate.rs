@@ -43,6 +43,7 @@ pub fn validate(
     // Quantities resolve against every `unitdef` in the indexed package.
     let (units, _) = crate::units::build_registry_from_units(index.units());
     validate_facts(file, index, &mut diags);
+    validate_mappings(file, index, &mut diags);
     validate_queries(file, index, &units, &mut diags);
     validate_rules(file, index, &mut diags);
     check_temporals(file, &units, &mut diags);
@@ -255,6 +256,13 @@ fn check_unresolved(_file: &OntologyFile, resolved: &ResolvedFile, diags: &mut V
 fn check_duplicates(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
     let mut seen: HashMap<&str, Option<rowl::error::Span>> = HashMap::new();
     for decl in &file.declarations {
+        // A mapping declares no name — `decl_name_span` yields its `package://`
+        // source, and two mappings reading the same CSV under different `to:`
+        // templates are perfectly legal (spec §2 allows several templates; two
+        // blocks are just the multi-file spelling of that).
+        if matches!(decl, Declaration::Mapping(_)) {
+            continue;
+        }
         let (name, span) = decl_name_span(decl);
         if let Some(prev_span) = seen.get(name) {
             diags.push(
@@ -498,6 +506,125 @@ fn check_fact_value_ref(
     }
 }
 
+// ── Mapping validation (spec §5) ──────────────────────────────────────────────
+
+/// A mapping's `to:` templates are fact bodies with holes in them, so they get
+/// the same treatment hand-written facts get: every type must name a known
+/// concept, every property must name a known property (spec benefit #2 — "property
+/// names in the `to:` block are validated against `has` declarations exactly
+/// like a hand-written fact, catching typos in mapping authoring").
+///
+/// The `?var` holes are not validated here: the grammar already rejects a
+/// reference to an unbound variable at parse time (spec §4), and an unused
+/// *binding* is a warning, which is `dolfin-lint`'s `unused/variable` rule, not
+/// an error for this pass.
+fn validate_mappings(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diagnostic>) {
+    // A `:name` value inside a mapping may reference any fact in the file, the
+    // same set hand-written facts resolve against.
+    let fact_ids: HashSet<&str> = file
+        .declarations
+        .iter()
+        .filter_map(|d| match d {
+            Declaration::Fact(f) => Some(f.id.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    for decl in &file.declarations {
+        let Declaration::Mapping(m) = decl else { continue };
+
+        for template in &m.templates {
+            let subject = template.subject.to_string();
+            let ctx = format!("mapping template `{}`", subject);
+
+            for type_qn in &template.types {
+                // `a transit:Stop` names a type in an external vocabulary —
+                // there is no local declaration to find and its absence is not
+                // an error. Same reading as `resolve::resolve_type_ref`, which
+                // marks prefixed references resolved on sight, and as
+                // `check_property_qname` below. (The spec §10 example is
+                // exactly this shape.)
+                if type_qn.is_prefixed {
+                    continue;
+                }
+                let name = type_qn.last();
+                if index.get(&name).is_none() && index.get(&type_qn.full()).is_none() {
+                    diags.push(
+                        DiagnosticBuilder::error(
+                            DiagnosticCode::UNRESOLVED_TYPE,
+                            format!("unknown type `{}` in {}", name, ctx),
+                        )
+                        .span_opt(type_qn.span.map(Into::into))
+                        .build(),
+                    );
+                }
+            }
+
+            check_mapping_assertions(&template.assertions, &fact_ids, index, &ctx, diags);
+        }
+    }
+}
+
+fn check_mapping_assertions(
+    assertions: &[rowl::ast::MappingAssertion],
+    known_ids: &HashSet<&str>,
+    index: &SymbolIndex,
+    ctx: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    use rowl::ast::MappingAssertion;
+    for assertion in assertions {
+        match assertion {
+            MappingAssertion::Property { property, values, .. } => {
+                check_property_qname(property, index, ctx, diags);
+                for v in values {
+                    check_mapping_value(v, known_ids, index, ctx, diags);
+                }
+            }
+            MappingAssertion::Inverse { property, value, .. } => {
+                check_property_qname(property, index, ctx, diags);
+                check_mapping_value(value, known_ids, index, ctx, diags);
+            }
+            MappingAssertion::TypeHint { .. } => {}
+        }
+    }
+}
+
+fn check_mapping_value(
+    value: &rowl::ast::MappingValue,
+    known_ids: &HashSet<&str>,
+    index: &SymbolIndex,
+    ctx: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    use rowl::ast::MappingValue;
+    match value {
+        // An unqualified `:name` names a fact in this file, exactly as in a
+        // hand-written fact body.
+        MappingValue::Static {
+            value: FactValue::Reference { qualifier: None, name, span },
+            ..
+        } => {
+            if !known_ids.contains(name.as_str()) {
+                diags.push(
+                    DiagnosticBuilder::error(
+                        DiagnosticCode::UNRESOLVED_TYPE,
+                        format!("unresolved fact reference `:{}` in {}", name, ctx),
+                    )
+                    .span_opt(span.map(Into::into))
+                    .build(),
+                );
+            }
+        }
+        MappingValue::Block { assertions, .. } => {
+            check_mapping_assertions(assertions, known_ids, index, ctx, diags)
+        }
+        // A `{?var}` hole is filled from the CSV at translation time; there is
+        // no name here to resolve.
+        _ => {}
+    }
+}
+
 fn decl_name_span(decl: &Declaration) -> (&str, Option<rowl::error::Span>) {
     match decl {
         Declaration::Concept(c) => (c.name.get().as_str(), c.span),
@@ -506,6 +633,11 @@ fn decl_name_span(decl: &Declaration) -> (&str, Option<rowl::error::Span>) {
         Declaration::Fact(f) => (&f.id, f.span),
         Declaration::Query(q) => (&q.name, q.span),
         Declaration::Unit(u) => (u.name.get().as_str(), u.span),
+        // A mapping has no declared name; its source reference is the closest
+        // thing to an identity. Two mappings reading the same CSV are legal
+        // (different `to:` templates over one file), so `check_duplicates` must
+        // not flag them — see the `Mapping` guard there.
+        Declaration::Mapping(m) => (m.source.as_str(), m.span),
     }
 }
 
@@ -1782,5 +1914,250 @@ fact b2 a Booking
         // Restrictions intersect down the hierarchy (clarification.md).
         let src = "concept Puppy:\n  sub Dog\n  has neutered: optional boolean\n\nfact p a Puppy\n  name \"P\"\n";
         assert_eq!(messages(&s010(src, CLINIC)).len(), 1);
+    }
+
+    // ── Mapping `to:` templates (spec §5, benefit #2) ────────────────────────
+
+    fn all_diags(src: &str) -> Vec<Diagnostic> {
+        let file = parse(src);
+        let index = make_index(&file);
+        let resolved = make_resolved(&file, &index);
+        validate(&file, &index, &resolved)
+    }
+
+    const MAPPING_SCHEMA: &str = "\
+concept Stop:
+  has name: one string
+  has route: optional int
+";
+
+    /// The whole point of Phase 6: a typo'd property inside `to:` is an error,
+    /// with the same S004 shape a hand-written fact would get.
+    #[test]
+    fn typo_property_in_mapping_template_emits_s004() {
+        let src = format!(
+            "{MAPPING_SCHEMA}
+mapping from <package://stops.csv> as CSV
+  map:
+    id as ?id
+    label as ?label
+  to:
+    fact ap:{{?id}} a Stop
+      nmae ?label
+"
+        );
+        let diags: Vec<_> = all_diags(&src)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::UNKNOWN_PROPERTY)
+            .collect();
+        assert_eq!(diags.len(), 1, "expected exactly one S004, got: {:?}", diags);
+        assert!(diags[0].message.contains("nmae"), "{}", diags[0].message);
+        assert!(
+            diags[0].message.contains("mapping template `ap:{?id}`"),
+            "the diagnostic must name the template it came from: {}",
+            diags[0].message
+        );
+        // …and the same diagnostic a hand-written fact with the same typo gets,
+        // down to the code and the "did you mean …?" affordance.
+        let hand_written = format!(
+            "{MAPPING_SCHEMA}
+fact zaventem a Stop
+  nmae \"Zaventem\"
+"
+        );
+        let fact_diags: Vec<_> = all_diags(&hand_written)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::UNKNOWN_PROPERTY)
+            .collect();
+        assert_eq!(fact_diags.len(), 1);
+        assert_eq!(diags[0].severity, fact_diags[0].severity);
+        assert_eq!(diags[0].help, fact_diags[0].help);
+        assert_eq!(
+            diags[0].message.replace("mapping template `ap:{?id}`", "fact `zaventem`"),
+            fact_diags[0].message,
+        );
+    }
+
+    /// The correctly-spelled version of the same mapping is clean.
+    #[test]
+    fn known_property_in_mapping_template_is_clean() {
+        let src = format!(
+            "{MAPPING_SCHEMA}
+mapping from <package://stops.csv> as CSV
+  map:
+    id as ?id
+    label as ?label
+  to:
+    fact ap:{{?id}} a Stop
+      name ?label
+"
+        );
+        let diags = all_diags(&src);
+        assert!(diags.is_empty(), "expected no diagnostics, got: {:?}", diags);
+    }
+
+    /// An unknown concept after `a` is an error too, exactly as in a fact.
+    #[test]
+    fn unknown_type_in_mapping_template_emits_s001() {
+        let src = format!(
+            "{MAPPING_SCHEMA}
+mapping from <package://stops.csv> as CSV
+  map:
+    id as ?id
+  to:
+    fact ap:{{?id}} a Stpo
+"
+        );
+        let diags: Vec<_> = all_diags(&src)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::UNRESOLVED_TYPE)
+            .collect();
+        assert!(
+            diags.iter().any(|d| d.message.contains("Stpo")),
+            "expected an unresolved-type diagnostic for `Stpo`, got: {:?}",
+            diags
+        );
+    }
+
+    /// The spec §10 example is written entirely against external vocabularies
+    /// (`transit:`, `wgs84_pos:`), which the package cannot declare. It must
+    /// analyse clean — an error on it would light up the canonical example in
+    /// every editor.
+    #[test]
+    fn spec_example_mapping_has_no_diagnostics() {
+        let src = "\
+prefix <http://airport.example.com/> as ap
+prefix <http://vocab.org/transit/terms/> as transit
+prefix <http://www.w3.org/2003/01/geo/wgs84_pos#> as wgs84_pos
+
+mapping from <package://Airport.csv> as CSV
+  map:
+    id as ?id
+    stop as ?stop
+    latitude as ?lat
+    longitude as ?long
+  to:
+    fact ap:{?id} a transit:Stop
+      transit:route {?stop} as int
+      wgs84_pos:lat {?lat}
+      wgs84_pos:long {?long}
+";
+        let diags = all_diags(src);
+        assert!(diags.is_empty(), "expected no diagnostics, got: {:?}", diags);
+    }
+
+    /// Two mappings reading the same CSV are not a duplicate declaration — a
+    /// mapping declares no name at all.
+    #[test]
+    fn two_mappings_are_not_duplicate_declarations() {
+        let src = format!(
+            "{MAPPING_SCHEMA}
+mapping from <package://stops.csv> as CSV
+  map:
+    id as ?id
+  to:
+    fact ap:{{?id}} a Stop
+
+mapping from <package://stops.csv> as CSV
+  map:
+    id as ?id
+  to:
+    fact bp:{{?id}} a Stop
+"
+        );
+        let diags: Vec<_> = all_diags(&src)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::DUPLICATE_DECLARATION)
+            .collect();
+        assert!(diags.is_empty(), "unexpected duplicate diagnostics: {:?}", diags);
+    }
+
+    /// The `to:` walk is format-blind: a JSON or XPath mapping (`for each`,
+    /// path bindings) gets exactly the diagnostics of the same CSV mapping.
+    #[allow(clippy::type_complexity)]
+    fn csv_vs_json(
+        to: &str,
+    ) -> (Vec<(DiagnosticCode, String)>, Vec<(DiagnosticCode, String)>, Vec<(DiagnosticCode, String)>) {
+        let csv = format!(
+            "{MAPPING_SCHEMA}
+mapping from <package://stops.csv> as CSV
+  map:
+    id as ?id
+    label as ?label
+  to:
+{to}"
+        );
+        let json = format!(
+            "{MAPPING_SCHEMA}
+mapping from <package://stops.json> as JSONPath
+  for each \"$.stops[?(@.id)]\"
+  map:
+    \"$.id\" as ?id
+    \"$['label?']\" as ?label
+  to:
+{to}"
+        );
+        let xpath = format!(
+            "{MAPPING_SCHEMA}
+mapping from <package://stops.xml> as XPath
+  for each \"//stop[@kind='a?b']\"
+  map:
+    \"@id\" as ?id
+    \"label[2]/text()\" as ?label
+  to:
+{to}"
+        );
+        let codes = |src: &str| all_diags(src).into_iter().map(|d| (d.code, d.message)).collect();
+        (codes(&csv), codes(&json), codes(&xpath))
+    }
+
+    /// `resolve_mapping`: an unknown type after `a` resolves the same way
+    /// for CSV, JSON and XPath.
+    #[test]
+    fn json_mapping_resolves_types_like_csv() {
+        let (csv, json, xpath) = csv_vs_json("    fact ap:{?id} a Stpo\n      name ?label\n");
+        assert!(csv.iter().any(|(c, m)| *c == DiagnosticCode::UNRESOLVED_TYPE && m.contains("Stpo")), "{csv:?}");
+        assert_eq!(csv, json);
+        assert_eq!(csv, xpath);
+    }
+
+    /// `validate_mappings`: a typo'd property is the same S004 for CSV, JSON
+    /// and XPath.
+    #[test]
+    fn json_mapping_validates_like_csv() {
+        let (csv, json, xpath) = csv_vs_json("    fact ap:{?id} a Stop\n      nmae ?label\n");
+        assert!(csv.iter().any(|(c, _)| *c == DiagnosticCode::UNKNOWN_PROPERTY), "{csv:?}");
+        assert_eq!(csv, json);
+        assert_eq!(csv, xpath);
+        let (csv, json, xpath) = csv_vs_json("    fact ap:{?id} a Stop\n      name ?label\n");
+        assert!(csv.is_empty() && json.is_empty() && xpath.is_empty(), "{csv:?} / {json:?} / {xpath:?}");
+    }
+
+    /// Spreadsheet mappings (S5) resolve and validate exactly like the same CSV
+    /// mapping: `sheet` / `header row` change nothing in the `to:` walk.
+    #[test]
+    fn sheet_mapping_validates_like_csv() {
+        for to in [
+            "    fact ap:{?id} a Stpo\n      name ?label\n",
+            "    fact ap:{?id} a Stop\n      nmae ?label\n",
+            "    fact ap:{?id} a Stop\n      name ?label\n",
+        ] {
+            let (csv, _, _) = csv_vs_json(to);
+            for format in ["XLSX", "ODS"] {
+                let sheet = format!(
+                    "{MAPPING_SCHEMA}
+mapping from <package://stops.xlsx> as {format}
+  sheet \"Stops ?id\"
+  header row 3
+  map:
+    id as ?id
+    label as ?label
+  to:
+{to}"
+                );
+                let got: Vec<_> = all_diags(&sheet).into_iter().map(|d| (d.code, d.message)).collect();
+                assert_eq!(got, csv, "{format}: {to}");
+            }
+        }
     }
 }
