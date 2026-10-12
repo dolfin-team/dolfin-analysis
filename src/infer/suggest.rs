@@ -82,7 +82,7 @@ concept Agent:
 concept Employee:
   sub Agent
   has employer: optional Agent
-  has badge: string
+  has badge: any string
 
 concept Manager:
   sub Employee

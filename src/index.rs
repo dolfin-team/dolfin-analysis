@@ -642,13 +642,13 @@ impl SymbolIndex {
     /// ponytail: rebuilt per call, O(package schema); cache it next to
     /// `global` if it shows up in profiles.
     pub fn type_index(&self) -> TypeIndex {
-        let files: Vec<(QualifiedName, &OntologyFile)> = self.schemas().collect();
-        TypeIndex::build(files.iter().map(|(ns, f)| (ns, *f)))
+        let files: Vec<(&str, QualifiedName, &OntologyFile)> = self.schemas().collect();
+        TypeIndex::build(files.iter().map(|(_, ns, f)| (ns, *f)))
     }
 
     /// Every indexed file's schema, under its declared namespace, else its
     /// file stem (the namespaces [`type_index`](Self::type_index) uses).
-    fn schemas(&self) -> impl Iterator<Item = (QualifiedName, &OntologyFile)> {
+    fn schemas(&self) -> impl Iterator<Item = (&str, QualifiedName, &OntologyFile)> {
         self.by_file.iter().filter_map(|(path, fs)| {
             let schema = fs.schema.as_deref()?;
             // Deliberate asymmetry: a header gives all its parts, a path
@@ -657,17 +657,22 @@ impl SymbolIndex {
                 Some(h) => h.parts.clone(),
                 None => file_stem(path).into_iter().collect(),
             };
-            Some((QualifiedName::new(parts, None), schema))
+            Some((path.as_str(), QualifiedName::new(parts, None), schema))
         })
     }
 
     /// The concept of [`type_index`](Self::type_index) name `full_name`
     /// (`ns.Concept`, or bare in the root namespace).
     pub fn concept_ast(&self, full_name: &str) -> Option<&rowl::ConceptDef> {
+        self.concept_in_file(full_name).map(|(_, c)| c)
+    }
+
+    /// [`concept_ast`](Self::concept_ast) and the index key of its file.
+    pub fn concept_in_file(&self, full_name: &str) -> Option<(&str, &rowl::ConceptDef)> {
         let (ns, local) = full_name.rsplit_once('.').unwrap_or(("", full_name));
         self.schemas()
-            .filter(|(q, _)| q.full() == ns)
-            .find_map(|(_, f)| f.concepts_as_ref().into_iter().find(|c| *c.name.get() == local))
+            .filter(|(_, q, _)| q.full() == ns)
+            .find_map(|(path, _, f)| f.concepts_as_ref().into_iter().find(|c| *c.name.get() == local).map(|c| (path, c)))
     }
 
     /// The concepts and properties of the project file indexed under `path`

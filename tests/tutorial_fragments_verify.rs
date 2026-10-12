@@ -11,6 +11,10 @@ const INFERENCE: &str = include_str!("../../docs/src/language/code/rules-inferen
 const WEIGHT: &str = include_str!("../../docs/src/language/code/rules-weight.dlf");
 const FACTS: &str = include_str!("../../docs/src/language/code/facts-weight.dlf");
 const GUARD: &str = include_str!("../../docs/src/language/code/rules-guard.dlf");
+const HAPPYPAWS: &str = include_str!("../../docs/src/language/code/happypaws.dlf");
+const SCHEDULING: &str = include_str!("../../docs/src/language/code/scheduling.dlf");
+const SYNTAX_MD: &str = include_str!("../../docs/src/language/reference/syntax.md");
+const CH06_MD: &str = include_str!("../../docs/src/language/tutorial/06-how-many-vaccines.md");
 
 // Chapters 13/epilogue prefix the model with these; they must not break parsing.
 const PREFIXES: &str = "\
@@ -60,4 +64,22 @@ fn ch12_guard_rails() {
 #[test]
 fn ch13_and_epilogue() {
     check("ch13/epilogue story-so-far", &[PREFIXES, SCHEMA, INFERENCE, WEIGHT, GUARD]);
+}
+
+/// ch9 "story so far" puts happypaws (owner required) + scheduling facts together:
+/// `biscuit` must carry an owner or S010 fires.
+#[test]
+fn ch9_happypaws_scheduling_no_s010() {
+    check("ch9 story-so-far", &[HAPPYPAWS, SCHEDULING]);
+}
+
+/// Book states the new default (no keyword = `1..*`, `optional` = `0..*`); stale wording must be gone.
+#[test]
+fn cardinality_docs_state_new_default() {
+    assert!(!SYNTAX_MD.contains("any number (default)"));
+    assert!(!SYNTAX_MD.contains("| `optional`   | 0..1"));
+    assert!(SYNTAX_MD.contains("| *(none)*     | `1..*` |"));
+    assert!(SYNTAX_MD.contains("| `optional`   | `0..*` |"));
+    assert!(!CH06_MD.contains("(0 to 1)"));
+    assert!(CH06_MD.contains("Required (1 to"));
 }

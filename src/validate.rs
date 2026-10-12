@@ -11,7 +11,8 @@
 //!   comparison (which can only match nothing)
 //! - **S009** Bare fact value that is not a fact, enum member or concept (of
 //!   the package, or one enum member of a direct import; several: ambiguous)
-//! - **S010** Fact missing a required field (`one`, `some`, `exactly n`, `at least n`)
+//! - **S010** Fact missing a required field (`one`, `some`, `exactly n`, `at least n`, or no
+//!   keyword: bare `has`)
 //! - **S030** `symmetric` / `transitive` axiom while the `reasoning` line leaves OWL off
 //! - **S031** Rule that only restates a `symmetric` / `transitive` / `inverse of`
 //!   axiom (warning + delete fix; hint to enable OWL when OWL is off)
@@ -508,7 +509,7 @@ fn validate_facts(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
 
     for decl in &file.declarations {
         let Declaration::Fact(f) = decl else { continue };
-        check_required_fields(f, file, &types, &entailed, diags);
+        check_required_fields(f, file, index, &types, &entailed, diags);
         check_edge_annotations(f, file, &types, diags);
 
         // §7.1 — each type name must resolve to a known concept.
@@ -574,8 +575,9 @@ fn prop_last(types: &crate::infer::TypeIndex, p: crate::infer::PropId) -> &str {
 }
 
 /// **S010** — every field whose merged cardinality (own + inherited, see
-/// [`crate::infer::TypeIndex`]) has a minimum above zero must be set on the
-/// fact. A type that does not resolve to exactly one concept is skipped (S001
+/// [`crate::infer::TypeIndex`]) has a minimum above zero (`one`, `some`,
+/// `exactly n`, `at least n≥1`, or a bare `has`: no keyword is `1..*`;
+/// `optional` / `any` / `set of` are `0..*`) must be set on the fact. A type that does not resolve to exactly one concept is skipped (S001
 /// reports unknown ones). A field `p` is set on fact `F` by:
 /// - `F`'s own `p value` line;
 /// - an `is p of F` line in another fact;
@@ -586,9 +588,13 @@ fn prop_last(types: &crate::infer::TypeIndex, p: crate::infer::PropId) -> &str {
 ///
 /// A field some rule asserts in its `then:` (itself or an inverse) is never
 /// reported: whether the rule fires is not known statically.
+///
+/// A field declared bare (no keyword) in a project file gets the fix
+/// "Add `any` (field may be absent)" ([`declare_fix::add_any_fix`]).
 fn check_required_fields(
     f: &rowl::ast::FactDef,
     file: &OntologyFile,
+    index: &SymbolIndex,
     types: &crate::infer::TypeIndex,
     entailed: &Entailed,
     diags: &mut Vec<Diagnostic>,
@@ -608,7 +614,7 @@ fn check_required_fields(
     let into = entailed.into.get(f.id.as_str());
     let points_at_f = |p: &str| into.is_some_and(|ps| ps.contains(p));
     // Field name → first fact type requiring it, sorted for stable output.
-    let mut missing: std::collections::BTreeMap<String, String> = Default::default();
+    let mut missing: std::collections::BTreeMap<String, (String, crate::infer::ClassId)> = Default::default();
     let ns = QualifiedName::default();
     for type_qn in &f.types {
         let [class] = types.classes_for(&ns, file, type_qn)[..] else { continue };
@@ -624,19 +630,20 @@ fn check_required_fields(
                 || inverses.any(|q| points_at_f(q) || entailed.rule_heads.contains(q))
                 || (entailed.owl && types.is_symmetric(p) && points_at_f(name));
             if !is_set {
-                missing.entry(name.to_owned()).or_insert_with(|| type_qn.full());
+                missing.entry(name.to_owned()).or_insert_with(|| (type_qn.full(), class));
             }
         }
     }
-    for (field, ty) in missing {
-        diags.push(
-            DiagnosticBuilder::error(
-                DiagnosticCode::MISSING_REQUIRED_VALUE,
-                format!("missing required field `{field}` in fact `{}` (type `{ty}`)", f.id),
-            )
-            .span_opt(f.id_span.or(f.span).map(Into::into))
-            .build(),
-        );
+    for (field, (ty, class)) in missing {
+        let mut b = DiagnosticBuilder::error(
+            DiagnosticCode::MISSING_REQUIRED_VALUE,
+            format!("missing required field `{field}` in fact `{}` (type `{ty}`)", f.id),
+        )
+        .span_opt(f.id_span.or(f.span).map(Into::into));
+        if let Some(fix) = declare_fix::add_any_fix(&field, class, types, file, index) {
+            b = b.fix(fix);
+        }
+        diags.push(b.build());
     }
 }
 
@@ -786,7 +793,7 @@ fn check_reified_properties(file: &OntologyFile, index: &SymbolIndex, diags: &mu
                         );
                     }
                     let (dc, rc) = (p.domain_cardinality.as_ref(), p.range_cardinality.as_ref());
-                    if crate::infer::bounds(dc) != crate::infer::bounds(rc) {
+                    if crate::infer::side_bounds(dc) != crate::infer::side_bounds(rc) {
                         let show = |c: Option<&rowl::Cardinality>| c.map_or_else(|| "none".to_owned(), |c| c.to_string());
                         diags.push(
                             DiagnosticBuilder::warning(
@@ -3180,15 +3187,25 @@ concept Booking:
                 "missing required field `neutered` in fact `rex` (type `Dog`)",
             ]
         );
-        let ok = "fact rex a Dog\n  name \"Rex\"\n  neutered true\n";
+        let ok = "fact rex a Dog\n  name \"Rex\"\n  neutered true\n  toys \"ball\"\n";
         assert!(s010(ok, CLINIC).is_empty(), "{:?}", s010(ok, CLINIC));
     }
 
     #[test]
-    fn optional_any_and_bare_fields_not_required() {
-        // nickname (optional), tags (any), toys (no cardinality = any).
-        let src = "fact tom a Animal\n  name \"Tom\"\n";
+    fn optional_and_any_fields_not_required() {
+        // nickname (optional = 0..*) and tags (any) stay unset; toys is set.
+        let src = "fact tom a Animal\n  name \"Tom\"\n  toys \"ball\"\n";
         assert!(s010(src, CLINIC).is_empty(), "{:?}", s010(src, CLINIC));
+    }
+
+    #[test]
+    fn bare_field_is_required_s010() {
+        // No cardinality keyword = required, 1..* (decision 2026-11-21).
+        let src = "fact tom a Animal\n  name \"Tom\"\n";
+        assert_eq!(
+            messages(&s010(src, CLINIC)),
+            ["missing required field `toys` in fact `tom` (type `Animal`)"]
+        );
     }
 
     #[test]
@@ -3237,7 +3254,13 @@ fact b2 a Booking
     fn subtype_cannot_relax_inherited_one() {
         // Restrictions intersect down the hierarchy (clarification.md).
         let src = "concept Puppy:\n  sub Dog\n  has neutered: optional boolean\n\nfact p a Puppy\n  name \"P\"\n";
-        assert_eq!(messages(&s010(src, CLINIC)).len(), 1);
+        assert_eq!(
+            messages(&s010(src, CLINIC)),
+            [
+                "missing required field `neutered` in fact `p` (type `Puppy`)",
+                "missing required field `toys` in fact `p` (type `Puppy`)",
+            ]
+        );
     }
 
     // ── S010 entailment (UX-9) ───────────────────────────────────────────────
@@ -3834,7 +3857,8 @@ fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCre
     /// a bare value is a local fact and stays clean.
     #[test]
     fn restriction_value_into_import_is_checked() {
-        let base = "prefix <http://ex.org/hr#> as hr\nconcept Person:\n  has knows: Person\nfact doc1 a Person\nconcept Boss:\n";
+        // any: doc1 sets no knows; this test is about import resolution, not S010.
+        let base = "prefix <http://ex.org/hr#> as hr\nconcept Person:\n  has knows: any Person\nfact doc1 a Person\nconcept Boss:\n";
         let diags = with_hr_import(&format!("{base}  sub Person with knows: = hr:Ghost\n"));
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].code, DiagnosticCode::NOT_DEFINED_BY_IMPORT);
@@ -3913,6 +3937,8 @@ fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCre
         crate::analyze(parse(src)).diagnostics
     }
 
+    /// Fixtures it runs on write `any` on fields the facts leave unset: the
+    /// tests are about the declare fix, not S010 (no keyword is `1..*`).
     fn assert_clean_after(src: &str) -> String {
         let fix = declare_fix(src).expect("declare fix");
         let out = apply(src, &fix);
@@ -3923,20 +3949,29 @@ fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCre
 
     #[test]
     fn s004_fact_unknown_property_offers_declare_has() {
-        let src = "concept Animal:\n  has name: string\nfact rex a Animal\n  weight 12\n";
+        let src = "concept Animal:\n  has name: any string\nfact rex a Animal\n  weight 12\n";
         let fix = declare_fix(src).expect("declare fix");
         assert_eq!(fix.description, "Declare property `weight: int` in `Animal`");
         assert_eq!(fix.edits.len(), 1);
-        assert_eq!(fix.edits[0].replacement, "\n  has weight: int");
+        assert_eq!(fix.edits[0].replacement, "\n  has weight: any int");
         let out = assert_clean_after(src);
-        assert!(out.starts_with("concept Animal:\n  has name: string\n  has weight: int\n"), "{out}");
+        assert!(out.starts_with("concept Animal:\n  has name: any string\n  has weight: any int\n"), "{out}");
+    }
+
+    #[test]
+    fn declare_fix_field_is_not_required() {
+        // `tom` sets no weight: the declared field must not raise S010 on it.
+        // any: the test is about the declare fix, not S010.
+        let src = "concept Animal:\n  has name: any string\nfact rex a Animal\n  weight 12\nfact tom a Animal\n";
+        let out = assert_clean_after(src);
+        assert!(out.contains("  has weight: any int\n"), "{out}");
     }
 
     #[test]
     fn declare_bodyless_concept() {
         let src = "concept Animal\nfact rex a Animal\n  weight 12\n";
         let out = assert_clean_after(src);
-        assert!(out.starts_with("concept Animal:\n  has weight: int\nfact"), "{out}");
+        assert!(out.starts_with("concept Animal:\n  has weight: any int\nfact"), "{out}");
         // `concept Animal:` with no body is not valid input.
         assert!(parse_ontology("concept Animal:\n").ontology.is_none());
     }
@@ -3949,7 +3984,7 @@ fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCre
         assert_eq!(d[0].fix.as_ref().unwrap().description, "Replace with `weight`");
         assert_eq!(d[1].severity, Severity::Hint);
         assert_eq!(d[1].span, d[0].span);
-        assert_eq!(d[1].fix.as_ref().unwrap().edits[0].replacement, "\n  has wieght: int");
+        assert_eq!(d[1].fix.as_ref().unwrap().edits[0].replacement, "\n  has wieght: any int");
     }
 
     #[test]
@@ -3965,13 +4000,13 @@ fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCre
 
     #[test]
     fn insert_after_axioms_and_before_iri_name() {
-        let axiom = "concept Animal:\n  has parent: Animal\n    transitive\nfact rex a Animal\n  weight 12\n";
+        let axiom = "concept Animal:\n  has parent: any Animal\n    transitive\nfact rex a Animal\n  weight 12\n";
         let out = assert_clean_after(axiom);
-        assert!(out.contains("    transitive\n  has weight: int\nfact"), "{out}");
+        assert!(out.contains("    transitive\n  has weight: any int\nfact"), "{out}");
 
-        let iri = "concept Animal:\n  has name: string\n    @iri_name <http://ex.org/name>\nfact rex a Animal\n  weight 12\n";
+        let iri = "concept Animal:\n  has name: any string\n    @iri_name <http://ex.org/name>\nfact rex a Animal\n  weight 12\n";
         let out = assert_clean_after(iri);
-        assert!(out.starts_with("concept Animal:\n  has weight: int\n  has name: string\n"), "{out}");
+        assert!(out.starts_with("concept Animal:\n  has weight: any int\n  has name: any string\n"), "{out}");
     }
 
     #[test]
@@ -3986,37 +4021,38 @@ fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCre
             ("other", "Animal".to_owned()),
         ];
         for (value, ty) in cases {
-            let src = format!("concept Animal:\n  has name: string\nfact other a Animal\nfact rex a Animal\n  weight {value}\n");
+            let src = format!("concept Animal:\n  has name: any string\nfact other a Animal\nfact rex a Animal\n  weight {value}\n");
             let fix = declare_fix(&src).unwrap_or_else(|| panic!("{value}: no fix"));
-            assert_eq!(fix.edits[0].replacement, format!("\n  has weight: {ty}"), "{value}");
+            let decl = if ty.starts_with("list of") { ty } else { format!("any {ty}") };
+            assert_eq!(fix.edits[0].replacement, format!("\n  has weight: {decl}"), "{value}");
             assert_clean_after(&src);
         }
         for value in ["<http://ex.org/x>", "quantity(12 kg)"] {
-            let src = format!("concept Animal:\n  has name: string\nfact rex a Animal\n  weight {value}\n");
+            let src = format!("concept Animal:\n  has name: any string\nfact rex a Animal\n  weight {value}\n");
             assert!(declare_fix(&src).is_none(), "{value}");
         }
     }
 
     #[test]
     fn mixed_literals_fall_back_to_string_and_reanalyse_clean() {
-        let src = "concept Animal:\n  has name: string\nfact rex a Animal\n  weight 12\n  weight \"x\"\n";
+        let src = "concept Animal:\n  has name: any string\nfact rex a Animal\n  weight 12\n  weight \"x\"\n";
         // Both lines are S004; each sees every value of the fact.
-        let one_line = "concept Animal:\n  has name: string\nfact rex a Animal\n  weight 12, \"x\"\n";
+        let one_line = "concept Animal:\n  has name: any string\nfact rex a Animal\n  weight 12, \"x\"\n";
         assert_clean_after(one_line);
         let fix = declare_fix(src).expect("declare fix");
-        assert_eq!(fix.edits[0].replacement, format!("\n  has weight: {}", rowl::PrimitiveKind::String.name()));
+        assert_eq!(fix.edits[0].replacement, format!("\n  has weight: any {}", rowl::PrimitiveKind::String.name()));
         assert_clean_after(src);
     }
 
     #[test]
     fn indent_follows_file_or_default() {
         let four = "concept Animal:\n    has name: string\nfact rex a Animal\n  weight 12\n";
-        assert_eq!(declare_fix(four).unwrap().edits[0].replacement, "\n    has weight: int");
+        assert_eq!(declare_fix(four).unwrap().edits[0].replacement, "\n    has weight: any int");
         let four_bodyless = "concept Animal\nconcept Plant:\n    has name: string\nfact rex a Animal\n  weight 12\n";
-        assert_eq!(declare_fix(four_bodyless).unwrap().edits[0].replacement, ":\n    has weight: int");
+        assert_eq!(declare_fix(four_bodyless).unwrap().edits[0].replacement, ":\n    has weight: any int");
         let none = "concept Animal\nfact rex a Animal\n  weight 12\n";
         let pad = " ".repeat(rowl::DEFAULT_INDENT);
-        assert_eq!(declare_fix(none).unwrap().edits[0].replacement, format!(":\n{pad}has weight: int"));
+        assert_eq!(declare_fix(none).unwrap().edits[0].replacement, format!(":\n{pad}has weight: any int"));
     }
 
     #[test]
@@ -4027,7 +4063,7 @@ fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCre
 
     #[test]
     fn two_facts_same_unknown_property_identical_edits() {
-        let src = "concept Animal:\n  has name: string\nfact rex a Animal\n  weight 12\nfact tom a Animal\n  weight 3\n";
+        let src = "concept Animal:\n  has name: any string\nfact rex a Animal\n  weight 12\nfact tom a Animal\n  weight 3\n";
         let fixes: Vec<_> = s004(src).into_iter().filter_map(|d| d.fix).collect();
         assert_eq!(fixes.len(), 2);
         let (a, b) = (&fixes[0].edits[0], &fixes[1].edits[0]);
@@ -4054,11 +4090,11 @@ fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCre
     #[test]
     fn inverse_gets_fix_only_when_range_resolves() {
         // `is owns of alice`: `owns` is a field of alice's concept, holding a Pet.
-        let src = "concept Person:\n  has name: string\nconcept Pet\nfact alice a Person\nfact rex a Pet\n  is owns of alice\n";
+        let src = "concept Person:\n  has name: any string\nconcept Pet\nfact alice a Person\nfact rex a Pet\n  is owns of alice\n";
         let fix = declare_fix(src).expect("declare fix");
         assert_eq!(fix.description, "Declare property `owns: Pet` in `Person`");
         let out = assert_clean_after(src);
-        assert!(out.contains("  has name: string\n  has owns: Pet\n"), "{out}");
+        assert!(out.contains("  has name: any string\n  has owns: any Pet\n"), "{out}");
         // Untyped current fact: no range, no fix.
         let src = "concept Person:\n  has name: string\nfact alice a Person\nfact rex a Nope\n  is owns of alice\n";
         assert!(declare_fix(src).is_none());
@@ -4230,13 +4266,14 @@ query bulletin:
 
     // ── S032: `list(...)` fact values ─────────────────────────────────────────
 
+    // any: these list-shape tests leave follower / n unset (not about S010).
     const LIST_ONTO: &str = "\
 concept Algo:
   has steps: list of Step
-  has follower: Person
+  has follower: any Person
   has tags: set of string
   has path: list of int
-  has n: int
+  has n: any int
 
 concept Person:
   has id: int

@@ -25,7 +25,7 @@ pub mod facts;
 pub mod suggest;
 pub mod rules;
 
-use rowl::{Cardinality, Declaration, OntologyFile, PrimitiveKind, PropertyAxiom, QualifiedName, TypeRef};
+use rowl::{Cardinality, Collection, Declaration, HasDeclaration, OntologyFile, PrimitiveKind, PropertyAxiom, QualifiedName, TypeRef};
 
 pub type ClassId = u32;
 pub type PropId = u32;
@@ -180,7 +180,7 @@ impl TypeIndex {
                         }
                         for has in &c.has_declarations {
                             let pid = idx.intern_prop(ns, &has.name);
-                            let (min, max) = bounds(has.cardinality.as_ref());
+                            let (min, max) = has_bounds(has);
                             let values = scope.values(&idx.classes, &has.type_ref);
                             if let Some(c) = has.collection {
                                 idx.collections.insert(pid, c);
@@ -203,7 +203,7 @@ impl TypeIndex {
                                     let prop = idx.intern_prop(ns, &has.name);
                                     let values = scope.values(&idx.classes, &has.type_ref);
                                     idx.add_domain_range(prop, &[], &values);
-                                    let (min, max) = bounds(has.cardinality.as_ref());
+                                    let (min, max) = has_bounds(has);
                                     EdgeAnnotation { prop, name: has.name.clone(), min, max }
                                 })
                                 .collect();
@@ -218,7 +218,7 @@ impl TypeIndex {
                         // The range cardinality bounds values per subject
                         // (`mother: Human -> one Human`: one mother each). The
                         // domain cardinality bounds the inverse direction.
-                        let (min, max) = bounds(p.range_cardinality.as_ref());
+                        let (min, max) = side_bounds(p.range_cardinality.as_ref());
                         idx.add_domain_range(pid, &domain, &values);
                         for c in domain {
                             merge(&mut own, (c, pid), min, max, values.clone());
@@ -618,16 +618,22 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// `(min, max)` a cardinality allows; no modifier means `any`.
-pub(crate) fn bounds(card: Option<&Cardinality>) -> (usize, Option<usize>) {
+/// `(min, max)` of a **property side** only (`property p: D -> R`).
+/// `None -> (0, None)`, pending user decision (todo 1062). Never use it for a
+/// `has` field: use `HasDeclaration::bounds`.
+pub(crate) fn side_bounds(card: Option<&Cardinality>) -> (usize, Option<usize>) {
     match card {
-        None | Some(Cardinality::Any { .. }) => (0, None),
-        Some(Cardinality::One { .. }) => (1, Some(1)),
-        Some(Cardinality::Optional { .. }) => (0, Some(1)),
-        Some(Cardinality::Some { .. }) => (1, None),
-        Some(Cardinality::Exact { value, .. }) => (*value, Some(*value)),
-        Some(Cardinality::Range { min, max, .. }) => (*min, *max),
+        None => (0, None),
+        Some(c) => (c.min_bound(), c.max_bound()),
     }
+}
+
+/// `has.bounds()` for fact checking. Infer counts every list MEMBER
+/// (`infer/facts.rs` flattens `list(a, b, c)`; `infer/node.rs` compares the
+/// count with max), not list nodes. So a `list of` field has no max here.
+fn has_bounds(has: &HasDeclaration) -> (usize, Option<usize>) {
+    let (min, max) = has.bounds();
+    if has.collection == Some(Collection::List) { (min, None) } else { (min, max) }
 }
 
 /// Intersect a new declaration into the constraint at `key`.
@@ -775,14 +781,25 @@ property badge: at most 2 Employee -> string
     }
 
     #[test]
+    fn bare_field_and_bare_key_bounds() {
+        let idx = build(&[("t", "concept A:\n  has key code: string\n  has n: string\n  has path: list of int\n")]);
+        let a = idx.class_id("t.A").unwrap();
+        let k = |p| idx.constraint(a, idx.prop_id(p).unwrap()).map(|k| (k.min, k.max)).unwrap();
+        assert_eq!(k("t.n"), (1, None));
+        assert_eq!(k("t.code"), (1, Some(1)));
+        // Infer counts list members: a `list of` field has no max.
+        assert_eq!(k("t.path"), (0, None));
+    }
+
+    #[test]
     fn subclass_narrows_inherited_constraint() {
         let idx = build(&[("hr", FIXTURE)]);
         let c = |n| idx.class_id(n).unwrap();
         let employer = idx.prop_id("hr.employer").unwrap();
 
-        // No modifier = any: the domain alone gives no restriction.
+        // No modifier = required (1..*).
         let on_employee = idx.constraint(c("hr.Employee"), employer).unwrap();
-        assert_eq!((on_employee.min, on_employee.max), (0, None));
+        assert_eq!((on_employee.min, on_employee.max), (1, None));
         // Manager adds `one`.
         let on_manager = idx.constraint(c("hr.Manager"), employer).unwrap();
         assert_eq!((on_manager.min, on_manager.max), (1, Some(1)));

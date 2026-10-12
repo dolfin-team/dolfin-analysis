@@ -78,6 +78,15 @@ fn s036_equal_or_absent_no_warning() {
         assert_eq!(count(&src, DiagnosticCode::SYMMETRIC_CARDINALITY_MISMATCH), 0, "{head}");
     }
 }
+#[test]
+fn symmetric_optional_vs_any_no_s036() {
+    // `optional` is 0..*, same as `any` (decision 2026-11-21): no mismatch.
+    let src = format!("{D}property p: optional A -> any A\n  symmetric\n");
+    assert_eq!(count(&src, DiagnosticCode::SYMMETRIC_CARDINALITY_MISMATCH), 0);
+    // Control: a real mismatch still warns, so nothing masks the zero.
+    let bad = format!("{D}property p: optional A -> one A\n  symmetric\n");
+    assert_eq!(count(&bad, DiagnosticCode::SYMMETRIC_CARDINALITY_MISMATCH), 1);
+}
 
 // S037
 const R_REQ: &str = "property r: A -> B\n  has q: one string\n";

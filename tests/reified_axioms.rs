@@ -34,6 +34,12 @@ fn reflexive_required_rejected() {
     assert_eq!(count(&s, DiagnosticCode::REIFIED_REFLEXIVE_REQUIRED), 1);
 }
 #[test]
+fn reflexive_with_bare_annotation_is_refused() {
+    // No cardinality keyword = required, 1..* (decision 2026-11-21).
+    let s = format!("{P}property knows: any Person -> any Person\n  reflexive\n  has since: date\n");
+    assert_eq!(count(&s, DiagnosticCode::REIFIED_REFLEXIVE_REQUIRED), 1);
+}
+#[test]
 fn reflexive_optional_with_role_keys_ok() {
     // `has key {p}_source` keys a role: it is no required annotation.
     let s = format!(

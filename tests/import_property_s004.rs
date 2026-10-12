@@ -99,7 +99,7 @@ fn cross_file_concept_edit_targets_other_file() {
     let fix = declare_fix("facts.dlf", "fact rex a Animal\n  weight 12\n", &[("animals.dlf", animals)]).expect("fix");
     let e = &fix.edits[0];
     assert_eq!(e.file, "animals.dlf");
-    assert_eq!(e.replacement, "\n  has weight: int");
+    assert_eq!(e.replacement, "\n  has weight: any int");
     assert_eq!(e.span.start.offset, animals.trim_end().len(), "end of the `has name` line");
 }
 
@@ -119,7 +119,7 @@ fn concept_in_both_current_and_other_uses_current() {
     let fix = declare_fix("cur.dlf", current, &[("other.dlf", other)]).expect("fix");
     assert!(fix.edits[0].file.is_empty(), "same-document edit");
     assert_eq!(fix.edits[0].span.start.offset, "concept Animal:\n    has name: string".len());
-    assert_eq!(fix.edits[0].replacement, "\n    has weight: int");
+    assert_eq!(fix.edits[0].replacement, "\n    has weight: any int");
 }
 
 #[test]

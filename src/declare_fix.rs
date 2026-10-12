@@ -96,8 +96,13 @@ pub(crate) fn declare_property_fix(
     };
     // First resolvable type; one declare fix per diagnostic.
     let owner = owner_types.iter().find_map(|t| resolve_owner(t, file, index))?;
+    // A list is already optional (`0..1`); any other field gets an explicit
+    // `any`, since no keyword is required (`1..*`, decision 2026-11-21) and
+    // would raise S010 on every other fact of the concept.
+    let is_list = matches!(asserted, Asserted::Values([FactValue::List { .. }]));
+    let decl = if is_list { ty.clone() } else { format!("{} {ty}", rowl::ast::Cardinality::Any { span: None }) };
     let written = rowl::lexer::escape_name(&name);
-    let line = format!("has {written}: {ty}");
+    let line = format!("has {written}: {decl}");
     let (span, text) = concept_field_insert(owner.def, &line, &field_indent(owner.schema))?;
     let edit = match owner.target {
         Target::Current => TextEdit::new(span.into(), text),
@@ -208,4 +213,70 @@ fn concept_field_insert(c: &ConceptDef, line: &str, indent: &str) -> Option<(Spa
         if b.offset > a.offset { b } else { a }
     });
     Some((Span { start: end, end }, format!("\n{pad}{line}")))
+}
+
+/// Title of the S010 fix on a bare field.
+pub(crate) const ADD_ANY_TITLE: &str = "Add `any` (field may be absent)";
+
+/// S010 fix for a field `field` of class `class` written with no cardinality
+/// keyword (required since 2026-11-21): insert `any ` before its type, in each
+/// project file that declares it bare on `class` or an ancestor. `None` when a
+/// keyword (or a key) also requires it, when a property side requires it (the
+/// fix would not clear S010), or when no declaration has the canonical
+/// `name: T` layout (no source text here, so no other layout is edited).
+/// Imported concepts are not in the type index, so never edited.
+pub(crate) fn add_any_fix(
+    field: &str,
+    class: crate::infer::ClassId,
+    types: &crate::infer::TypeIndex,
+    file: &OntologyFile,
+    index: &SymbolIndex,
+) -> Option<FixSuggestion> {
+    let mut ancestors: Vec<_> = types.superclasses(class).iter().copied().collect();
+    ancestors.sort_by_key(|&c| types.class_name(c)); // HashSet order is not stable
+    let ns = QualifiedName::default();
+    // (target, concept, the file its spans come from).
+    let owners: Vec<(Target, &ConceptDef, &OntologyFile)> = std::iter::once(class)
+        .chain(ancestors)
+        .filter_map(|c| {
+            let full = types.class_name(c);
+            let local = full.rsplit('.').next().unwrap_or(full);
+            // Same file first, when the fact's own resolution picks this class.
+            let here = file.concepts_as_ref().into_iter().find(|d| *d.name.get() == local);
+            if let Some(def) = here.filter(|_| types.classes_for(&ns, file, &QualifiedName::from_single(local.to_owned())) == [c]) {
+                return Some((Target::Current, def, file));
+            }
+            let (key, def) = index.concept_in_file(full)?;
+            Some((Target::File(key.to_owned()), def, index.file_schema(key)?))
+        })
+        .collect();
+    let decls = || owners.iter().flat_map(|(t, d, f)| d.has_declarations.iter().filter(|h| h.name == field).map(move |h| (t, h, *f)));
+    if decls().any(|(_, h, _)| !h.is_bare() && h.is_required()) {
+        return None;
+    }
+    // ponytail: any same-named required property side in these files blocks the fix, whatever its domain.
+    let side_required = owners.iter().map(|(_, _, f)| *f).chain([file]).flat_map(|f| &f.declarations).any(|d| {
+        matches!(d, Declaration::Property(p) if *p.name.get() == field
+            && crate::infer::side_bounds(p.range_cardinality.as_ref()).0 >= 1)
+    });
+    if side_required {
+        return None;
+    }
+    let prefix = rowl::ast::Cardinality::any_prefix();
+    let mut edits: Vec<TextEdit> = decls()
+        .filter(|(_, h, _)| h.is_bare() && h.derived_value().is_none())
+        .filter_map(|(target, h, _)| {
+            let start = h.type_ref.span()?.start;
+            (start.offset == h.name_span?.end.offset + rowl::ast::NAME_TYPE_GAP).then(|| {
+                let span: dolfin_diagnostic::Span = Span { start, end: start }.into();
+                match target {
+                    Target::Current => TextEdit::new(span, prefix.clone()),
+                    Target::File(key) => TextEdit::new_in_file(key.clone(), span, prefix.clone()),
+                }
+            })
+        })
+        .collect();
+    edits.sort_by(|a, b| (&a.file, a.span.start.offset).cmp(&(&b.file, b.span.start.offset)));
+    edits.dedup_by(|a, b| a.file == b.file && a.span.start.offset == b.span.start.offset);
+    (!edits.is_empty()).then(|| FixSuggestion::new(ADD_ANY_TITLE, edits))
 }
