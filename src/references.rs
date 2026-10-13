@@ -44,6 +44,7 @@ pub fn find_references_in_file(file: &OntologyFile, target: &str) -> Vec<Span> {
             }
             Declaration::Fact(f) => collect_fact(f, target, &mut out),
             Declaration::Unit(_) => {}
+            Declaration::Alias(_) => {}
             // A mapping's `to:` templates name concepts and properties exactly
             // as a hand-written fact does, so rename / find-references must
             // reach into them. The `?var`s are *not* collected here: they are

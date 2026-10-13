@@ -7,7 +7,7 @@
 //! [`crate::types`] to produce diagnostics.
 
 use rowl::{
-    Declaration, FactDef, HasDeclaration, OntologyFile, TypeRef,
+    Declaration, FactDef, HasDeclaration, ImportedOntology, OntologyFile, QualifiedName, TypeRef,
     ast::{MappingAssertion, MappingDef, MappingValue},
     error::Span,
 };
@@ -19,12 +19,15 @@ use crate::index::SymbolIndex;
 /// A single name reference found in the source and its resolution outcome.
 #[derive(Debug, Clone)]
 pub struct ResolvedRef {
-    /// The name as written in source (last component of a qualified name).
+    /// The name as written in source (`hr:Ghost`, `org.hr.Ghost`).
     pub name: String,
     /// Source span of the reference (not the definition).
     pub source_span: Option<Span>,
     /// The canonical name in the index, if resolution succeeded.
     pub resolved: Option<String>,
+    /// IRI of the direct import whose namespace the reference points into,
+    /// when that import does not define it.
+    pub not_in_import: Option<String>,
 }
 
 impl ResolvedRef {
@@ -58,88 +61,97 @@ impl ResolvedFile {
 /// Walk all type references in `file` and resolve them against `index`.
 pub fn resolve_file(file: &OntologyFile, index: &SymbolIndex) -> ResolvedFile {
     let mut result = ResolvedFile::default();
+    let cx = Scope { index, file };
 
     for decl in &file.declarations {
         match decl {
             Declaration::Concept(c) => {
                 for parent in &c.parents {
-                    resolve_type_ref(parent, index, &mut result);
+                    resolve_type_ref(parent, &cx, &mut result);
                 }
                 for has in &c.has_declarations {
-                    resolve_has(has, index, &mut result);
+                    resolve_has(has, &cx, &mut result);
                 }
             }
             Declaration::Property(p) => {
-                resolve_type_ref(&p.domain, index, &mut result);
-                resolve_type_ref(&p.range, index, &mut result);
+                resolve_type_ref(&p.domain, &cx, &mut result);
+                resolve_type_ref(&p.range, &cx, &mut result);
             }
             Declaration::Rule(_) => {}
-            Declaration::Fact(f) => resolve_fact(f, index, &mut result),
+            Declaration::Fact(f) => resolve_fact(f, &cx, &mut result),
             Declaration::Query(_) => {}
             Declaration::Unit(_) => {}
+            Declaration::Alias(_) => {}
             // A `to:` template's types resolve exactly like a hand-written
             // fact's (spec benefit #2). Property names are checked by
             // `validate::validate_mappings`, mirroring facts, which resolve
             // types here and properties there.
-            Declaration::Mapping(m) => resolve_mapping(m, index, &mut result),
+            Declaration::Mapping(m) => resolve_mapping(m, &cx, &mut result),
         }
     }
 
     result
 }
 
-fn resolve_has(has: &HasDeclaration, index: &SymbolIndex, out: &mut ResolvedFile) {
-    resolve_type_ref(&has.type_ref, index, out);
+/// What a reference resolves against: the index and its own file (whose
+/// prefixes and aliases are file-scoped).
+struct Scope<'a> {
+    index: &'a SymbolIndex,
+    file: &'a OntologyFile,
 }
 
-fn resolve_fact(f: &FactDef, index: &SymbolIndex, out: &mut ResolvedFile) {
+fn resolve_has(has: &HasDeclaration, cx: &Scope, out: &mut ResolvedFile) {
+    resolve_type_ref(&has.type_ref, cx, out);
+}
+
+fn resolve_fact(f: &FactDef, cx: &Scope, out: &mut ResolvedFile) {
     for type_qn in &f.types {
         let type_ref = TypeRef::Named { name: type_qn.clone(), span: type_qn.span };
-        resolve_type_ref(&type_ref, index, out);
+        resolve_type_ref(&type_ref, cx, out);
     }
 }
 
 /// Resolve every type name a mapping's `to:` templates instantiate — the types
 /// after `a`, plus any `a <Type>` hint inside an anonymous block.
-fn resolve_mapping(m: &MappingDef, index: &SymbolIndex, out: &mut ResolvedFile) {
+fn resolve_mapping(m: &MappingDef, cx: &Scope, out: &mut ResolvedFile) {
     for template in &m.templates {
         for type_qn in &template.types {
             let type_ref = TypeRef::Named { name: type_qn.clone(), span: type_qn.span };
-            resolve_type_ref(&type_ref, index, out);
+            resolve_type_ref(&type_ref, cx, out);
         }
-        resolve_mapping_assertions(&template.assertions, index, out);
+        resolve_mapping_assertions(&template.assertions, cx, out);
     }
 }
 
 fn resolve_mapping_assertions(
     assertions: &[MappingAssertion],
-    index: &SymbolIndex,
+    cx: &Scope,
     out: &mut ResolvedFile,
 ) {
     for assertion in assertions {
         match assertion {
             MappingAssertion::TypeHint { type_ref, .. } => {
                 let named = TypeRef::Named { name: type_ref.clone(), span: type_ref.span };
-                resolve_type_ref(&named, index, out);
+                resolve_type_ref(&named, cx, out);
             }
             MappingAssertion::Property { values, .. } => {
                 for value in values {
-                    resolve_mapping_value(value, index, out);
+                    resolve_mapping_value(value, cx, out);
                 }
             }
-            MappingAssertion::Inverse { value, .. } => resolve_mapping_value(value, index, out),
+            MappingAssertion::Inverse { value, .. } => resolve_mapping_value(value, cx, out),
         }
     }
 }
 
-fn resolve_mapping_value(value: &MappingValue, index: &SymbolIndex, out: &mut ResolvedFile) {
+fn resolve_mapping_value(value: &MappingValue, cx: &Scope, out: &mut ResolvedFile) {
     match value {
         MappingValue::Block { type_hint, assertions, .. } => {
             if let Some(hint) = type_hint {
                 let named = TypeRef::Named { name: hint.clone(), span: hint.span };
-                resolve_type_ref(&named, index, out);
+                resolve_type_ref(&named, cx, out);
             }
-            resolve_mapping_assertions(assertions, index, out);
+            resolve_mapping_assertions(assertions, cx, out);
         }
         // Literals, `?var` holes, templated IRIs and `case` tables name no type.
         MappingValue::Static { .. }
@@ -149,17 +161,31 @@ fn resolve_mapping_value(value: &MappingValue, index: &SymbolIndex, out: &mut Re
     }
 }
 
-fn resolve_type_ref(type_ref: &TypeRef, index: &SymbolIndex, out: &mut ResolvedFile) {
+fn resolve_type_ref(type_ref: &TypeRef, cx: &Scope, out: &mut ResolvedFile) {
     if let TypeRef::Union { members, .. } = type_ref {
         for m in members {
-            resolve_type_ref(m, index, out);
+            resolve_type_ref(m, cx, out);
         }
         return;
     }
-    let TypeRef::Named { name, span } = type_ref else {
+    let TypeRef::Named { name: written, span } = type_ref else {
         // Primitives are always resolved.
         return;
     };
+    let aliased = expand_alias(written, cx.file);
+    let name = aliased.as_ref().unwrap_or(written);
+
+    // A ref into a direct import's namespace must name an IRI it defines.
+    if let Some((import, iri)) = imported_iri(name, cx) {
+        let defined = cx.index.imports().contains_key(&iri);
+        out.refs.push(ResolvedRef {
+            name: as_written(written),
+            source_span: *span,
+            resolved: defined.then_some(iri),
+            not_in_import: (!defined).then(|| import.iri.clone()),
+        });
+        return;
+    }
 
     // External URI-prefix reference (e.g. `ee:Truc` where `ee` maps to an IRI) —
     // mark as resolved immediately; the type lives outside this package.
@@ -168,9 +194,10 @@ fn resolve_type_ref(type_ref: &TypeRef, index: &SymbolIndex, out: &mut ResolvedF
     // CSV-Plan.md §4 C4 for the decision and when to revisit it.
     if name.is_prefixed {
         out.refs.push(ResolvedRef {
-            name: name.full(),
+            name: as_written(written),
             source_span: *span,
             resolved: Some(name.full()),
+            not_in_import: None,
         });
         return;
     }
@@ -184,9 +211,9 @@ fn resolve_type_ref(type_ref: &TypeRef, index: &SymbolIndex, out: &mut ResolvedF
     // a built-in the tooling knows about directly (see `dolfin_units`), not a
     // concept the user has to declare or drop `units.dlf` in their project
     // for. See dolfin-analysis::index::dimension_of for the matching S008 check.
-    let resolved = if index.get(&last).is_some() {
+    let resolved = if cx.index.get(&last).is_some() {
         Some(last.clone())
-    } else if index.get(&full).is_some() {
+    } else if cx.index.get(&full).is_some() {
         Some(full.clone())
     } else if dolfin_units::named_dimension(&last).is_some() {
         Some(last.clone())
@@ -195,8 +222,56 @@ fn resolve_type_ref(type_ref: &TypeRef, index: &SymbolIndex, out: &mut ResolvedF
     };
 
     out.refs.push(ResolvedRef {
-        name: full,
+        name: as_written(written),
         source_span: *span,
         resolved,
+        not_in_import: None,
     });
+}
+
+/// `name` as the user wrote it: `hr:Ghost` for a prefixed name, dotted otherwise.
+fn as_written(name: &QualifiedName) -> String {
+    match name.parts.split_first() {
+        Some((alias, local)) if name.is_prefixed => format!("{alias}:{}", local.join(".")),
+        _ => name.full(),
+    }
+}
+
+/// `name` with its first segment replaced by the target of the file's `alias`
+/// of that name, if any.
+fn expand_alias(name: &QualifiedName, file: &OntologyFile) -> Option<QualifiedName> {
+    if name.is_prefixed {
+        return None;
+    }
+    let (first, rest) = name.parts.split_first()?;
+    let target = file.declarations.iter().find_map(|d| match d {
+        Declaration::Alias(a) if a.name == *first => Some(&a.target),
+        _ => None,
+    })?;
+    Some(QualifiedName {
+        parts: target.parts.iter().chain(rest).cloned().collect(),
+        is_prefixed: target.is_prefixed,
+        span: name.span,
+    })
+}
+
+/// Whether `resolve_type_ref` alone decides `written`: a use of a file-scoped
+/// alias (a bad target is reported once, on the alias line) or a name in a
+/// direct import's namespace (S012 when the import does not define it). The
+/// fact and mapping type checks in `validate` skip these so they never
+/// contradict or repeat this pass.
+pub(crate) fn decided_by_alias_or_import(
+    written: &QualifiedName,
+    file: &OntologyFile,
+    index: &SymbolIndex,
+) -> bool {
+    expand_alias(written, file).is_some() || imported_iri(written, &Scope { index, file }).is_some()
+}
+
+/// The direct import whose namespace `name` points into, and the full IRI it
+/// names there (see [`rowl::package::imported_iri`]).
+fn imported_iri<'a>(name: &QualifiedName, cx: &Scope<'a>) -> Option<(&'a ImportedOntology, String)> {
+    rowl::package::imported_iri(name, &cx.file.prefixes, cx.index.imported_ontologies(), |full| {
+        cx.index.get(full).is_some()
+    })
 }

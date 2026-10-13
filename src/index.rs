@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dolfin_units::Dimensions;
-use rowl::{ConceptDef, Declaration, FactDef, OntologyFile, PrefixDecl, PropertyDef, QualifiedName, QueryDef, RuleDef, TypeRef, UnitDef, error::Span};
+use rowl::{AliasDecl, ConceptDef, Declaration, FactDef, ImportedOntology, OntologyFile, PrefixDecl, PropertyDef, QualifiedName, QueryDef, RuleDef, TypeRef, UnitDef, error::Span};
 use rowl::comment::{Comment, CommentMap};
 
 use crate::infer::TypeIndex;
@@ -55,6 +55,8 @@ pub struct Symbol {
     /// `dolfin_units::named_dimension`, e.g. `has weight: unit.Mass`) — the
     /// dimension a `quantity(...)` value assigned to it must have.
     pub dimension: Option<Dimensions>,
+    /// For a file-scoped `alias`, its target as written (`hr:Employee`).
+    pub alias_of: Option<String>,
 }
 
 // ── Per-file symbols ──────────────────────────────────────────────────────────
@@ -94,6 +96,7 @@ impl FileSymbols {
         for prefix in &file.prefixes {
             fs.insert_prefix(prefix, path);
         }
+        let mut aliases = Vec::new();
         for decl in &file.declarations {
             match decl {
                 Declaration::Concept(c) => fs.insert_concept(c, path),
@@ -104,6 +107,7 @@ impl FileSymbols {
                 // Unit declarations feed a separate project-wide unit registry
                 // (see `crate::units`), not the concept/property symbol map.
                 Declaration::Unit(u) => fs.units.push(u.clone()),
+                Declaration::Alias(a) => aliases.push(a),
                 // A mapping contributes no symbol to this index, by design.
                 // It declares no name of its own, and its `?var`s are scoped
                 // to their own mapping (spec §4) — indexing them here would
@@ -117,11 +121,31 @@ impl FileSymbols {
                 Declaration::Mapping(_) => {}
             }
         }
+        // After the declarations, so an alias never shadows a declared name
+        // (rowl reports that clash).
+        for a in aliases {
+            fs.insert_alias(a, path);
+        }
         fs
     }
 
     fn insert(&mut self, sym: Symbol) {
         self.symbols.insert(sym.name.clone(), sym);
+    }
+
+    fn insert_alias(&mut self, a: &AliasDecl, path: Option<&str>) {
+        if self.symbols.contains_key(&a.name) {
+            return;
+        }
+        self.insert(Symbol {
+            name: a.name.clone(),
+            kind: SymbolKind::Concept,
+            definition_span: a.span,
+            detail: format!("alias {} as {}", a.target.full(), a.name),
+            file: path.map(str::to_owned),
+            dimension: None,
+            alias_of: Some(a.target.full()),
+        });
     }
 
     fn insert_prefix(&mut self, prefix: &PrefixDecl, path: Option<&str>) {
@@ -132,6 +156,7 @@ impl FileSymbols {
             detail: format!("prefix {} → {}", prefix.alias, prefix.path),
             file: path.map(str::to_owned),
             dimension: None,
+            alias_of: None,
         });
     }
 
@@ -149,6 +174,7 @@ impl FileSymbols {
             detail,
             file: path.map(str::to_owned),
             dimension: None,
+            alias_of: None,
         });
         if let Some(variants) = &c.one_of {
             for variant in variants {
@@ -161,6 +187,7 @@ impl FileSymbols {
                     detail: format!("individual {} of {}", variant.name, c.name.get()),
                     file: path.map(str::to_owned),
                     dimension: None,
+                    alias_of: None,
                 });
             }
         }
@@ -184,6 +211,7 @@ impl FileSymbols {
                 ),
                 file: path.map(str::to_owned),
                 dimension: dimension_of(&has.type_ref),
+                alias_of: None,
             });
         }
     }
@@ -196,6 +224,7 @@ impl FileSymbols {
             detail: format!("property {}: {} → {}", p.name.get(), p.domain, p.range),
             file: path.map(str::to_owned),
             dimension: dimension_of(&p.range),
+            alias_of: None,
         });
     }
 
@@ -207,6 +236,7 @@ impl FileSymbols {
             detail: format!("rule {}", r.name),
             file: path.map(str::to_owned),
             dimension: None,
+            alias_of: None,
         });
     }
 
@@ -218,6 +248,7 @@ impl FileSymbols {
             detail: format!("query {}", q.name),
             file: path.map(str::to_owned),
             dimension: None,
+            alias_of: None,
         });
     }
 
@@ -235,6 +266,7 @@ impl FileSymbols {
             detail,
             file: path.map(str::to_owned),
             dimension: None,
+            alias_of: None,
         });
     }
 }
@@ -260,6 +292,11 @@ pub struct SymbolIndex {
     /// When the same name exists in multiple files the last writer wins
     /// (deterministic within a single `add_file` call).
     global: HashMap<String, Symbol>,
+    /// Symbols defined by direct imports, keyed by full IRI (`file: None`).
+    /// Kept apart from `global`: imports are only reachable by IRI.
+    imports: HashMap<String, Symbol>,
+    /// The direct imports themselves, for mapping refs to their namespaces.
+    imported: Vec<ImportedOntology>,
 }
 
 impl SymbolIndex {
@@ -292,7 +329,9 @@ impl SymbolIndex {
             let qualified: Vec<Symbol> = fs
                 .symbols
                 .values()
-                .filter(|s| !matches!(s.kind, SymbolKind::Prefix) && !s.name.contains('.'))
+                .filter(|s| {
+                    !matches!(s.kind, SymbolKind::Prefix) && s.alias_of.is_none() && !s.name.contains('.')
+                })
                 .map(|s| Symbol {
                     name: format!("{}.{}", stem, s.name),
                     ..s.clone()
@@ -303,7 +342,8 @@ impl SymbolIndex {
             }
         }
 
-        for sym in fs.symbols.values() {
+        // Aliases are file-scoped: they stay out of the global view.
+        for sym in fs.symbols.values().filter(|s| s.alias_of.is_none()) {
             self.global.insert(sym.name.clone(), sym.clone());
         }
         self.by_file.insert(path.to_owned(), fs);
@@ -326,12 +366,47 @@ impl SymbolIndex {
                 let still_elsewhere = self
                     .by_file
                     .values()
-                    .any(|other| other.symbols.contains_key(name));
+                    .any(|other| other.symbols.get(name).is_some_and(|s| s.alias_of.is_none()));
                 if !still_elsewhere {
                     self.global.remove(name);
                 }
             }
         }
+    }
+
+    /// Replace the direct imports. Only their own `defined` IRIs are indexed
+    /// (non-transitive).
+    pub fn set_imports(&mut self, imports: &[ImportedOntology]) {
+        self.imports = imports
+            .iter()
+            .flat_map(|imp| {
+                let from = match &imp.version {
+                    Some(v) => format!("{}@{v}", imp.iri),
+                    None => imp.iri.clone(),
+                };
+                imp.defined.iter().map(move |iri| Symbol {
+                    name: iri.clone(),
+                    kind: SymbolKind::Concept,
+                    definition_span: None,
+                    detail: format!("imported from {from}"),
+                    file: None,
+                    dimension: None,
+                    alias_of: None,
+                })
+            })
+            .map(|s| (s.name.clone(), s))
+            .collect();
+        self.imported = imports.to_vec();
+    }
+
+    /// Symbols defined by direct imports, keyed by full IRI.
+    pub fn imports(&self) -> &HashMap<String, Symbol> {
+        &self.imports
+    }
+
+    /// The direct imports set by [`set_imports`](Self::set_imports).
+    pub fn imported_ontologies(&self) -> &[ImportedOntology] {
+        &self.imported
     }
 
     // ── Queries ───────────────────────────────────────────────────────────────

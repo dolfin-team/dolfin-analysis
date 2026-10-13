@@ -236,8 +236,25 @@ fn push_assertions<'a>(assertions: &'a [FactAssertion], stack: &mut Vec<&'a Fact
 
 // ── Checks ────────────────────────────────────────────────────────────────────
 
-fn check_unresolved(_file: &OntologyFile, resolved: &ResolvedFile, diags: &mut Vec<Diagnostic>) {
+fn check_unresolved(file: &OntologyFile, resolved: &ResolvedFile, diags: &mut Vec<Diagnostic>) {
     for r in resolved.unresolved() {
+        // A bad alias target is reported once, on the alias line (dolfin-lsp-core
+        // `alias_diagnostics`), not again at each use of the alias.
+        let first = r.name.split(['.', ':']).next().unwrap_or_default();
+        if file.declarations.iter().any(|d| matches!(d, Declaration::Alias(a) if a.name == first)) {
+            continue;
+        }
+        if let Some(import) = &r.not_in_import {
+            diags.push(
+                DiagnosticBuilder::error(
+                    DiagnosticCode::NOT_DEFINED_BY_IMPORT,
+                    format!("`{}` is not defined by import `{import}`", r.name),
+                )
+                .span_opt(r.source_span.map(Into::into))
+                .build(),
+            );
+            continue;
+        }
         // The "Declare concept" quick-fix is produced by the lint rule
         // `semantic/unresolved-type` (dolfin-lint), which has the package-wide
         // knowledge needed to choose the right file for a prefixed reference
@@ -260,7 +277,8 @@ fn check_duplicates(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
         // source, and two mappings reading the same CSV under different `to:`
         // templates are perfectly legal (spec §2 allows several templates; two
         // blocks are just the multi-file spelling of that).
-        if matches!(decl, Declaration::Mapping(_)) {
+        // Alias clashes are checked by alias resolution (imports P1), not here.
+        if matches!(decl, Declaration::Mapping(_) | Declaration::Alias(_)) {
             continue;
         }
         let (name, span) = decl_name_span(decl);
@@ -353,6 +371,9 @@ fn validate_facts(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
 
         // §7.1 — each type name must resolve to a known concept.
         for type_qn in &f.types {
+            if crate::resolve::decided_by_alias_or_import(type_qn, file, index) {
+                continue;
+            }
             let name = type_qn.last();
             if index.get(&name).is_none() && index.get(&type_qn.full()).is_none() {
                 diags.push(
@@ -544,7 +565,7 @@ fn validate_mappings(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<D
                 // marks prefixed references resolved on sight, and as
                 // `check_property_qname` below. (The spec §10 example is
                 // exactly this shape.)
-                if type_qn.is_prefixed {
+                if type_qn.is_prefixed || crate::resolve::decided_by_alias_or_import(type_qn, file, index) {
                     continue;
                 }
                 let name = type_qn.last();
@@ -633,6 +654,7 @@ fn decl_name_span(decl: &Declaration) -> (&str, Option<rowl::error::Span>) {
         Declaration::Fact(f) => (&f.id, f.span),
         Declaration::Query(q) => (&q.name, q.span),
         Declaration::Unit(u) => (u.name.get().as_str(), u.span),
+        Declaration::Alias(a) => (a.name.as_str(), a.span),
         // A mapping has no declared name; its source reference is the closest
         // thing to an identity. Two mappings reading the same CSV are legal
         // (different `to:` templates over one file), so `check_duplicates` must
@@ -2159,5 +2181,87 @@ mapping from <package://stops.xlsx> as {format}
                 assert_eq!(got, csv, "{format}: {to}");
             }
         }
+    }
+
+    /// Diagnostics with import `http://ex.org/hr` (namespace `org.hr`,
+    /// stem `http://ex.org/hr#`) defining only `Employee`.
+    fn with_hr_import(src: &str) -> Vec<Diagnostic> {
+        let file = parse(src);
+        let mut index = make_index(&file);
+        index.set_imports(&[rowl::ImportedOntology {
+            iri: "http://ex.org/hr".to_string(),
+            version: None,
+            namespaces: vec![(
+                rowl::QualifiedName::new(vec!["org".into(), "hr".into()], None),
+                "http://ex.org/hr#".to_string(),
+            )],
+            defined: ["http://ex.org/hr#Employee".to_string()].into(),
+        }]);
+        let resolved = make_resolved(&file, &index);
+        validate(&file, &index, &resolved)
+    }
+
+    #[test]
+    fn symbol_not_exported_by_import_is_flagged() {
+        for src in [
+            "prefix <http://ex.org/hr#> as hr\nconcept Boss:\n  sub hr:Ghost\n",
+            "prefix org.hr as hr\nconcept Boss:\n  sub hr:Ghost\n",
+            "concept Boss:\n  sub org.hr.Ghost\n",
+        ] {
+            let diags = with_hr_import(src);
+            assert_eq!(diags.len(), 1, "{src}: {diags:?}");
+            assert_eq!(diags[0].code, DiagnosticCode::NOT_DEFINED_BY_IMPORT);
+            assert!(diags[0].message.contains("`http://ex.org/hr`"), "{}", diags[0].message);
+        }
+    }
+
+    #[test]
+    fn symbol_exported_by_import_is_clean() {
+        for src in [
+            "prefix <http://ex.org/hr#> as hr\nconcept Boss:\n  sub hr:Employee\n",
+            "prefix org.hr as hr\nconcept Boss:\n  sub hr:Employee\n",
+            "concept Boss:\n  sub org.hr.Employee\n",
+        ] {
+            assert!(with_hr_import(src).is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn alias_resolves_through_import() {
+        let ok = "prefix org.hr as hr\nalias hr:Employee as Emp\nconcept X:\n  sub Emp\n";
+        assert!(with_hr_import(ok).is_empty());
+        // A bad target is reported on the alias line (dolfin-lsp-core), not at `sub G`.
+        let bad = "prefix org.hr as hr\nalias hr:Ghost as G\nconcept X:\n  sub G\n";
+        assert!(with_hr_import(bad).is_empty());
+    }
+
+    /// Fact and mapping types resolve through prefixes and aliases into the
+    /// import like `sub` does: clean when defined, S012 (once) when not.
+    #[test]
+    fn fact_and_mapping_types_resolve_through_import() {
+        for ty in ["hr:Employee", "org.hr.Employee", "Emp"] {
+            let src = format!("prefix org.hr as hr\nalias hr:Employee as Emp\nfact bob a {ty}\n");
+            assert!(with_hr_import(&src).is_empty(), "{src}: {:?}", with_hr_import(&src));
+        }
+        let diags = with_hr_import("prefix org.hr as hr\nfact bob a hr:Ghost\n");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, DiagnosticCode::NOT_DEFINED_BY_IMPORT);
+        // Quoted as written: colon for a prefixed name, dots for a dotted one.
+        assert!(diags[0].message.contains("`hr:Ghost` is not defined by import"), "{}", diags[0].message);
+        assert!(!diags[0].message.contains("hr.Ghost"), "{}", diags[0].message);
+        let diags = with_hr_import("fact bob a org.hr.Ghost\n");
+        assert!(diags[0].message.contains("`org.hr.Ghost` is not defined by import"), "{}", diags[0].message);
+        let diags = with_hr_import("fact bob a Nope\n");
+        assert!(diags.iter().any(|d| d.code == DiagnosticCode::UNRESOLVED_TYPE && d.message.contains("Nope")), "{diags:?}");
+        // Mapping `to:` types: an unprefixed alias of an import type.
+        let mapping = "prefix org.hr as hr\nalias hr:Employee as Emp\n\
+            mapping from <package://e.csv> as CSV\n  map:\n    id as ?id\n  to:\n    fact e:{?id} a Emp\n";
+        assert!(with_hr_import(mapping).is_empty(), "{:?}", with_hr_import(mapping));
+    }
+
+    #[test]
+    fn prefix_outside_imports_stays_opaque() {
+        let src = "prefix <http://other.org/x#> as x\nconcept Boss:\n  sub x:Anything\n";
+        assert!(with_hr_import(src).is_empty());
     }
 }
