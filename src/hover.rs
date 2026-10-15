@@ -38,7 +38,7 @@ fn hover_in_decl(
                 return table.get(&c.name).map(|s| markdown_symbol(s));
             }
             // Check parent type references.
-            for parent in &c.parents {
+            for parent in c.parents.iter().chain(&c.equivalent_to) {
                 if let Some(t) = hover_type_ref(parent, table, pos) {
                     return Some(t);
                 }
@@ -60,8 +60,7 @@ fn hover_in_decl(
             if span_contains(p.span, pos) {
                 return table.get(&p.name).map(|s| markdown_symbol(s));
             }
-            hover_type_ref(&p.domain, table, pos)
-                .or_else(|| hover_type_ref(&p.range, table, pos))
+            p.domains().chain(p.ranges()).find_map(|t| hover_type_ref(t, table, pos))
         }
         Declaration::Rule(r) => {
             if span_contains(r.span, pos) {
@@ -102,9 +101,10 @@ fn hover_type_ref(type_ref: &TypeRef, table: &SymbolTable, pos: Location) -> Opt
                 None
             }
         }
-        TypeRef::Union { members, .. } => {
+        TypeRef::Union { members, .. } | TypeRef::Intersection { members, .. } => {
             members.iter().find_map(|m| hover_type_ref(m, table, pos))
         }
+        TypeRef::Complement { inner, .. } => hover_type_ref(inner, table, pos),
     }
 }
 

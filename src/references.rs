@@ -9,7 +9,7 @@ use rowl::{
     ast::{
         AggregationQuery, Constraint, ConstraintBlock, DisjBranch, ExistenceBlock, FactAssertion,
         FactDef, FactValue, HasDeclaration, InverseTriple, MappingAssertion, MappingDef,
-        MappingValue, Object, Pattern, PropertyPattern, QueryClause, QueryComposition, QueryDef,
+        MappingValue, Object, Pattern, PropertyAxiom, PropertyPattern, QueryClause, QueryComposition, QueryDef,
         RuleDef, SubjectBlock, SubjectPattern, ThenBlock, ThenItem, TypeRef,
     },
     error::{Location, Span},
@@ -25,7 +25,7 @@ pub fn find_references_in_file(file: &OntologyFile, target: &str) -> Vec<Span> {
     for decl in &file.declarations {
         match decl {
             Declaration::Concept(c) => {
-                for parent in &c.parents {
+                for parent in c.parents.iter().chain(&c.equivalent_to) {
                     collect_type_ref(parent, target, &mut out);
                 }
                 for has in &c.has_declarations {
@@ -33,8 +33,16 @@ pub fn find_references_in_file(file: &OntologyFile, target: &str) -> Vec<Span> {
                 }
             }
             Declaration::Property(p) => {
-                collect_type_ref(&p.domain, target, &mut out);
-                collect_type_ref(&p.range, target, &mut out);
+                for t in p.domains().chain(p.ranges()) {
+                    collect_type_ref(t, target, &mut out);
+                }
+                for a in &p.axioms {
+                    if let PropertyAxiom::Sub { property, .. } | PropertyAxiom::InverseOf { property, .. } = a {
+                        if name_matches(property, target) {
+                            out.extend(property.span);
+                        }
+                    }
+                }
             }
             Declaration::Rule(r) => {
                 collect_rule(r, target, &mut out);
@@ -469,9 +477,18 @@ fn collect_type_ref(tr: &TypeRef, target: &str, out: &mut Vec<Span>) {
                     out.push(*s);
                 }
         }
-        TypeRef::Union { members, .. } => {
+        TypeRef::Union { members, .. } | TypeRef::Intersection { members, .. } => {
             for m in members {
                 collect_type_ref(m, target, out);
+            }
+        }
+        TypeRef::Complement { inner, .. } => collect_type_ref(inner, target, out),
+        TypeRef::Restriction { property, filler, .. } => {
+            if name_matches(property, target) {
+                out.extend(property.span);
+            }
+            if let Some(class) = filler.class() {
+                collect_type_ref(class, target, out);
             }
         }
         TypeRef::Primitive { .. } => {}
@@ -733,6 +750,17 @@ mod tests {
             !refs.is_empty(),
             "expected at least one ref to has_owner in then block"
         );
+    }
+
+    #[test]
+    fn finds_property_in_sub_and_inverse_of_lines() {
+        let src = "property occurrentPartOf\nproperty other\nproperty pp\n  sub occurrentPartOf\nproperty qq\n  inverse of occurrentPartOf\n";
+        let file = parse(src);
+        let refs = find_references_in_file(&file, "occurrentPartOf");
+        assert_eq!(refs.len(), 2, "expected the `sub` and `inverse of` names, got {:?}", refs);
+        // The span is the name only, not the `sub` keyword.
+        assert_eq!(&src[refs[0].start.offset..refs[0].end.offset], "occurrentPartOf");
+        assert!(find_references_in_file(&file, "other").is_empty());
     }
 
     // ── Mappings ─────────────────────────────────────────────────────────────

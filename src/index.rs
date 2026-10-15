@@ -221,9 +221,9 @@ impl FileSymbols {
             name: p.name.get().clone(),
             kind: SymbolKind::Property,
             definition_span: p.span,
-            detail: format!("property {}: {} → {}", p.name.get(), p.domain, p.range),
+            detail: property_detail(p),
             file: path.map(str::to_owned),
-            dimension: dimension_of(&p.range),
+            dimension: p.ranges().next().and_then(dimension_of),
             alias_of: None,
         });
     }
@@ -274,6 +274,17 @@ impl FileSymbols {
 /// If `type_ref` is a named reference whose last name segment matches a
 /// well-known physical dimension (`unit.Mass`, `Speed`, …), the dimension it
 /// denotes.
+/// `property p: D → R`, an absent side shown as `Thing` (anything);
+/// `property p` when neither side is given.
+fn property_detail(p: &PropertyDef) -> String {
+    let (d, r) = (p.domains().next(), p.ranges().next());
+    if d.is_none() && r.is_none() {
+        return format!("property {}", p.name.get());
+    }
+    let side = |t: Option<&TypeRef>| t.map_or_else(|| "Thing".to_string(), ToString::to_string);
+    format!("property {}: {} → {}", p.name.get(), side(d), side(r))
+}
+
 fn dimension_of(type_ref: &TypeRef) -> Option<Dimensions> {
     let TypeRef::Named { name, .. } = type_ref else {
         return None;
@@ -507,7 +518,7 @@ impl SymbolIndex {
 ///
 /// `"/path/to/there.dlf"` → `Some("there")`
 /// `"file:///path/to/there.dlf"` → `Some("there")`
-fn file_stem(path: &str) -> Option<String> {
+pub fn file_stem(path: &str) -> Option<String> {
     let stripped = path.strip_prefix("file://").unwrap_or(path);
     std::path::Path::new(stripped)
         .file_stem()

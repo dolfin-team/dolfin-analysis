@@ -34,7 +34,7 @@ pub fn resolve(file: &OntologyFile, table: &SymbolTable) -> Vec<Diagnostic> {
     for decl in &file.declarations {
         match decl {
             Declaration::Concept(c) => {
-                for parent in &c.parents {
+                for parent in c.parents.iter().chain(&c.equivalent_to) {
                     check_type_ref(parent, table, &mut diags);
                 }
                 for has in &c.has_declarations {
@@ -42,8 +42,9 @@ pub fn resolve(file: &OntologyFile, table: &SymbolTable) -> Vec<Diagnostic> {
                 }
             }
             Declaration::Property(p) => {
-                check_type_ref(&p.domain, table, &mut diags);
-                check_type_ref(&p.range, table, &mut diags);
+                for t in p.domains().chain(p.ranges()) {
+                    check_type_ref(t, table, &mut diags);
+                }
             }
             Declaration::Rule(_) => {}
             Declaration::Fact(_) => {}
@@ -90,11 +91,12 @@ fn check_type_ref(type_ref: &TypeRef, table: &SymbolTable, diags: &mut Vec<Diagn
                 ));
             }
         }
-        TypeRef::Union { members, .. } => {
+        TypeRef::Union { members, .. } | TypeRef::Intersection { members, .. } => {
             for m in members {
                 check_type_ref(m, table, diags);
             }
         }
+        TypeRef::Complement { inner, .. } => check_type_ref(inner, table, diags),
         // Primitive refs are always valid.
         TypeRef::Primitive { .. } => {}
     }

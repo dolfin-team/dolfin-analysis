@@ -106,7 +106,8 @@ impl SymbolTable {
     }
 
     fn insert_property(&mut self, p: &PropertyDef) {
-        let detail = format!("property {}: {} → {}", p.name, p.domain, p.range);
+        let side = |t: Option<&TypeRef>| t.map_or_else(|| "Thing".to_string(), ToString::to_string);
+        let detail = format!("property {}: {} → {}", p.name, side(p.domains().next()), side(p.ranges().next()));
         self.symbols.insert(
             p.name.clone(),
             Symbol {

@@ -66,7 +66,7 @@ pub fn resolve_file(file: &OntologyFile, index: &SymbolIndex) -> ResolvedFile {
     for decl in &file.declarations {
         match decl {
             Declaration::Concept(c) => {
-                for parent in &c.parents {
+                for parent in c.parents.iter().chain(&c.equivalent_to) {
                     resolve_type_ref(parent, &cx, &mut result);
                 }
                 for has in &c.has_declarations {
@@ -74,8 +74,9 @@ pub fn resolve_file(file: &OntologyFile, index: &SymbolIndex) -> ResolvedFile {
                 }
             }
             Declaration::Property(p) => {
-                resolve_type_ref(&p.domain, &cx, &mut result);
-                resolve_type_ref(&p.range, &cx, &mut result);
+                for t in p.domains().chain(p.ranges()) {
+                    resolve_type_ref(t, &cx, &mut result);
+                }
             }
             Declaration::Rule(_) => {}
             Declaration::Fact(f) => resolve_fact(f, &cx, &mut result),
@@ -162,15 +163,24 @@ fn resolve_mapping_value(value: &MappingValue, cx: &Scope, out: &mut ResolvedFil
 }
 
 fn resolve_type_ref(type_ref: &TypeRef, cx: &Scope, out: &mut ResolvedFile) {
-    if let TypeRef::Union { members, .. } = type_ref {
-        for m in members {
-            resolve_type_ref(m, cx, out);
+    let (written, span) = match type_ref {
+        TypeRef::Named { name, span } => (name, span),
+        TypeRef::Union { members, .. } | TypeRef::Intersection { members, .. } => {
+            for m in members {
+                resolve_type_ref(m, cx, out);
+            }
+            return;
         }
-        return;
-    }
-    let TypeRef::Named { name: written, span } = type_ref else {
+        TypeRef::Complement { inner, .. } => return resolve_type_ref(inner, cx, out),
+        // The property is checked by `types::check_restrictions`.
+        TypeRef::Restriction { filler, .. } => {
+            if let Some(class) = filler.class() {
+                resolve_type_ref(class, cx, out);
+            }
+            return;
+        }
         // Primitives are always resolved.
-        return;
+        TypeRef::Primitive { .. } => return,
     };
     let aliased = expand_alias(written, cx.file);
     let name = aliased.as_ref().unwrap_or(written);

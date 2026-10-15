@@ -141,8 +141,9 @@ impl TypeIndex {
                     }
                     Declaration::Property(p) => {
                         let pid = idx.intern_prop(ns, p.name.get());
-                        let domain = scope.classes(&idx.classes, &p.domain);
-                        let values = scope.values(&idx.classes, &p.range);
+                        // An absent side constrains nothing.
+                        let domain = p.domains().next().map_or_else(Vec::new, |d| scope.classes(&idx.classes, d));
+                        let values = p.ranges().next().map_or_else(Vec::new, |r| scope.values(&idx.classes, r));
                         // The range cardinality bounds values per subject
                         // (`mother: Human -> one Human`: one mother each). The
                         // domain cardinality bounds the inverse direction.
@@ -335,7 +336,16 @@ impl<'a> Scope<'a> {
                 ids.into_iter().map(ValueType::Class).collect()
             }
             TypeRef::Primitive { kind, .. } => vec![ValueType::Primitive(*kind)],
-            TypeRef::Union { members, .. } => members.iter().flat_map(|m| self.values(classes, m)).collect(),
+            // ponytail: an intersection flattens to its members' union — an
+            // over-approximation, fine for advisory completion.
+            TypeRef::Union { members, .. } | TypeRef::Intersection { members, .. } => {
+                members.iter().flat_map(|m| self.values(classes, m)).collect()
+            }
+            // `not T` gives no positive value type; empty means "unconstrained".
+            TypeRef::Complement { .. } => Vec::new(),
+            // ponytail: a bare `with p: C` restricts nothing about the value's
+            // own class; unconstrained until completion learns restrictions.
+            TypeRef::Restriction { .. } => Vec::new(),
         }
     }
 

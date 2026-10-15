@@ -1086,7 +1086,7 @@ fn check_constraint_block(
 
 // ── Shared property-reference check ───────────────────────────────────────────
 
-fn check_property_qname(
+pub(crate) fn check_property_qname(
     property: &QualifiedName,
     index: &SymbolIndex,
     ctx: &str,
