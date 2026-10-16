@@ -204,6 +204,11 @@ impl<'a> Builder<'a> {
                     self.prop(o, property, AssertedValue::Node(s));
                 }
             }
+            // A path says nothing about the ends' types; only their nodes.
+            Pattern::PathTriple { subject, object, .. } => {
+                self.subject(subject);
+                self.object(object);
+            }
             // Not rendered in N3 either.
             Pattern::Quantified { .. } | Pattern::QueryCall { .. } => {}
         }

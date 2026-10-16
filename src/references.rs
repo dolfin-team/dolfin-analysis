@@ -539,6 +539,15 @@ fn collect_pattern(p: &Pattern, target: &str, out: &mut Vec<Span>) {
                 }
             collect_object(object, target, out);
         }
+        Pattern::PathTriple { path, object, .. } => {
+            for property in path.names() {
+                if name_matches(property, target)
+                    && let Some(s) = property.span {
+                        out.push(s);
+                    }
+            }
+            collect_object(object, target, out);
+        }
     }
 }
 

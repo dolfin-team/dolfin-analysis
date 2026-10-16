@@ -11,7 +11,7 @@ repository = "https://github.com/dolfin-team/dolfin-analysis"
 readme = "README.md"
 
 [dependencies]
-rowl = "0.1.10"
+rowl = "0.2.0"
 dolfin-diagnostic = "0.1.9"
 dolfin-units = "0.1.9"
 thiserror = "2.0.18"

@@ -853,7 +853,9 @@ fn check_rule(
 
 fn collect_pattern_vars(pattern: &Pattern, out: &mut HashSet<String>) {
     match pattern {
-        Pattern::Triple { subject, object, .. } | Pattern::Inverse { subject, object, .. } => {
+        Pattern::Triple { subject, object, .. }
+        | Pattern::Inverse { subject, object, .. }
+        | Pattern::PathTriple { subject, object, .. } => {
             collect_subject_vars(subject, out);
             collect_object_vars(object, out);
         }
@@ -1051,6 +1053,11 @@ fn check_rule_pattern(
             check_property_qname(property, index, ctx, diags);
             if let Object::Constraint { block } = object {
                 check_constraint_block(block, index, ctx, diags);
+            }
+        }
+        Pattern::PathTriple { path, .. } => {
+            for property in path.names() {
+                check_property_qname(property, index, ctx, diags);
             }
         }
         Pattern::Type { .. } | Pattern::QueryCall { .. } => {}
