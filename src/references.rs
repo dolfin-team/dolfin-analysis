@@ -4,6 +4,7 @@
 //! this module walks every place a name can appear as a type reference and
 //! collects the source spans.
 
+use crate::SymbolKind;
 use rowl::{
     Declaration, OntologyFile,
     ast::{
@@ -21,6 +22,58 @@ use rowl::{
 /// A [`TypeRef::Named`] matches when either its `full()` or its `last()` part
 /// equals `target`.
 pub fn find_references_in_file(file: &OntologyFile, target: &str) -> Vec<Span> {
+    collect_file(file, Target { name: target, only: None })
+}
+
+/// [`find_references_in_file`] restricted to the uses that fit `kind`: a
+/// concept counts only where the name stands as a type (parents, ranges, `a X`,
+/// fact types), a property only where it stands as a property (assertions,
+/// axioms, triple patterns). Without it a property and a concept sharing a
+/// name would list each other's uses. Other kinds match by name alone.
+pub fn find_references_in_file_of_kind(
+    file: &OntologyFile,
+    target: &str,
+    kind: &SymbolKind,
+) -> Vec<Span> {
+    let only = match kind {
+        SymbolKind::Concept => Some(Role::Type),
+        SymbolKind::Property => Some(Role::Property),
+        _ => None,
+    };
+    collect_file(file, Target { name: target, only })
+}
+
+/// What a name stands for at one use site.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Type,
+    Property,
+    /// An individual, constant or query name.
+    Other,
+}
+
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    name: &'a str,
+    /// `None` matches every role.
+    only: Option<Role>,
+}
+
+impl Target<'_> {
+    fn matches(self, name: &rowl::ast::QualifiedName, role: Role) -> bool {
+        self.fits(role) && name_matches(name, self.name)
+    }
+
+    fn matches_str(self, name: &str, role: Role) -> bool {
+        self.fits(role) && name == self.name
+    }
+
+    fn fits(self, role: Role) -> bool {
+        self.only.is_none_or(|r| r == role)
+    }
+}
+
+fn collect_file(file: &OntologyFile, target: Target) -> Vec<Span> {
     let mut out = Vec::new();
     for decl in &file.declarations {
         match decl {
@@ -38,7 +91,7 @@ pub fn find_references_in_file(file: &OntologyFile, target: &str) -> Vec<Span> {
                 }
                 for a in &p.axioms {
                     if let PropertyAxiom::Sub { property, .. } | PropertyAxiom::InverseOf { property, .. } = a {
-                        if name_matches(property, target) {
+                        if target.matches(property, Role::Property) {
                             out.extend(property.span);
                         }
                     }
@@ -67,9 +120,9 @@ pub fn find_references_in_file(file: &OntologyFile, target: &str) -> Vec<Span> {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn collect_fact(f: &FactDef, target: &str, out: &mut Vec<Span>) {
+fn collect_fact(f: &FactDef, target: Target, out: &mut Vec<Span>) {
     for type_qn in &f.types {
-        if name_matches(type_qn, target)
+        if target.matches(type_qn, Role::Type)
             && let Some(s) = type_qn.span {
                 out.push(s);
             }
@@ -79,10 +132,10 @@ fn collect_fact(f: &FactDef, target: &str, out: &mut Vec<Span>) {
     }
 }
 
-fn collect_fact_assertion(assertion: &FactAssertion, target: &str, out: &mut Vec<Span>) {
+fn collect_fact_assertion(assertion: &FactAssertion, target: Target, out: &mut Vec<Span>) {
     match assertion {
         FactAssertion::Property { property, values, .. } => {
-            if name_matches(property, target)
+            if target.matches(property, Role::Property)
                 && let Some(s) = property.span {
                     out.push(s);
                 }
@@ -91,14 +144,14 @@ fn collect_fact_assertion(assertion: &FactAssertion, target: &str, out: &mut Vec
             }
         }
         FactAssertion::Inverse { property, value, .. } => {
-            if name_matches(property, target)
+            if target.matches(property, Role::Property)
                 && let Some(s) = property.span {
                     out.push(s);
                 }
             collect_fact_value(value, target, out);
         }
         FactAssertion::TypeHint { type_ref, .. } => {
-            if name_matches(type_ref, target)
+            if target.matches(type_ref, Role::Type)
                 && let Some(s) = type_ref.span {
                     out.push(s);
                 }
@@ -106,18 +159,18 @@ fn collect_fact_assertion(assertion: &FactAssertion, target: &str, out: &mut Vec
     }
 }
 
-fn collect_fact_value(value: &FactValue, target: &str, out: &mut Vec<Span>) {
+fn collect_fact_value(value: &FactValue, target: Target, out: &mut Vec<Span>) {
     match value {
         // `:Name` is the package namespace, which declares nothing.
         FactValue::Reference { qualifier: None, .. } => {}
         FactValue::Reference { name, span, .. } => {
-            if name == target
+            if target.matches_str(name, Role::Other)
                 && let Some(s) = span {
                     out.push(*s);
                 }
         }
         FactValue::Named { name, .. } => {
-            if name_matches(name, target)
+            if target.matches(name, Role::Other)
                 && let Some(s) = name.span {
                     out.push(s);
                 }
@@ -133,10 +186,10 @@ fn collect_fact_value(value: &FactValue, target: &str, out: &mut Vec<Span>) {
 
 // ── Mapping type / property references ────────────────────────────────────────
 
-fn collect_mapping(m: &MappingDef, target: &str, out: &mut Vec<Span>) {
+fn collect_mapping(m: &MappingDef, target: Target, out: &mut Vec<Span>) {
     for template in &m.templates {
         for type_qn in &template.types {
-            if name_matches(type_qn, target) {
+            if target.matches(type_qn, Role::Type) {
                 if let Some(s) = type_qn.span {
                     out.push(s);
                 }
@@ -146,11 +199,11 @@ fn collect_mapping(m: &MappingDef, target: &str, out: &mut Vec<Span>) {
     }
 }
 
-fn collect_mapping_assertions(assertions: &[MappingAssertion], target: &str, out: &mut Vec<Span>) {
+fn collect_mapping_assertions(assertions: &[MappingAssertion], target: Target, out: &mut Vec<Span>) {
     for assertion in assertions {
         match assertion {
             MappingAssertion::Property { property, values, .. } => {
-                if name_matches(property, target) {
+                if target.matches(property, Role::Property) {
                     if let Some(s) = property.span {
                         out.push(s);
                     }
@@ -160,7 +213,7 @@ fn collect_mapping_assertions(assertions: &[MappingAssertion], target: &str, out
                 }
             }
             MappingAssertion::Inverse { property, value, .. } => {
-                if name_matches(property, target) {
+                if target.matches(property, Role::Property) {
                     if let Some(s) = property.span {
                         out.push(s);
                     }
@@ -168,7 +221,7 @@ fn collect_mapping_assertions(assertions: &[MappingAssertion], target: &str, out
                 collect_mapping_value(value, target, out);
             }
             MappingAssertion::TypeHint { type_ref, .. } => {
-                if name_matches(type_ref, target) {
+                if target.matches(type_ref, Role::Type) {
                     if let Some(s) = type_ref.span {
                         out.push(s);
                     }
@@ -178,13 +231,13 @@ fn collect_mapping_assertions(assertions: &[MappingAssertion], target: &str, out
     }
 }
 
-fn collect_mapping_value(value: &MappingValue, target: &str, out: &mut Vec<Span>) {
+fn collect_mapping_value(value: &MappingValue, target: Target, out: &mut Vec<Span>) {
     match value {
         // A non-templated value is an ordinary `FactValue` and matches the same way.
         MappingValue::Static { value, .. } => collect_fact_value(value, target, out),
         MappingValue::Block { type_hint, assertions, .. } => {
             if let Some(hint) = type_hint {
-                if name_matches(hint, target) {
+                if target.matches(hint, Role::Type) {
                     if let Some(s) = hint.span {
                         out.push(s);
                     }
@@ -469,10 +522,10 @@ fn name_matches(name: &rowl::ast::QualifiedName, target: &str) -> bool {
     name.full() == target || name.last() == target
 }
 
-fn collect_type_ref(tr: &TypeRef, target: &str, out: &mut Vec<Span>) {
+fn collect_type_ref(tr: &TypeRef, target: Target, out: &mut Vec<Span>) {
     match tr {
         TypeRef::Named { name, span } => {
-            if name_matches(name, target)
+            if target.matches(name, Role::Type)
                 && let Some(s) = span {
                     out.push(*s);
                 }
@@ -484,7 +537,7 @@ fn collect_type_ref(tr: &TypeRef, target: &str, out: &mut Vec<Span>) {
         }
         TypeRef::Complement { inner, .. } => collect_type_ref(inner, target, out),
         TypeRef::Restriction { property, filler, .. } => {
-            if name_matches(property, target) {
+            if target.matches(property, Role::Property) {
                 out.extend(property.span);
             }
             if let Some(class) = filler.class() {
@@ -495,18 +548,18 @@ fn collect_type_ref(tr: &TypeRef, target: &str, out: &mut Vec<Span>) {
     }
 }
 
-fn collect_has(has: &HasDeclaration, target: &str, out: &mut Vec<Span>) {
+fn collect_has(has: &HasDeclaration, target: Target, out: &mut Vec<Span>) {
     collect_type_ref(&has.type_ref, target, out);
 }
 
-fn collect_rule(r: &RuleDef, target: &str, out: &mut Vec<Span>) {
+fn collect_rule(r: &RuleDef, target: Target, out: &mut Vec<Span>) {
     for pattern in &r.match_block.patterns {
         collect_pattern(pattern, target, out);
     }
     collect_then(&r.then_block, target, out);
 }
 
-fn collect_pattern(p: &Pattern, target: &str, out: &mut Vec<Span>) {
+fn collect_pattern(p: &Pattern, target: Target, out: &mut Vec<Span>) {
     match p {
         Pattern::Type { type_ref, .. } => {
             collect_type_ref(type_ref, target, out);
@@ -520,20 +573,20 @@ fn collect_pattern(p: &Pattern, target: &str, out: &mut Vec<Span>) {
             }
         }
         Pattern::Triple { property, object, .. } => {
-            if name_matches(property, target)
+            if target.matches(property, Role::Property)
                 && let Some(s) = property.span {
                     out.push(s);
                 }
             collect_object(object, target, out);
         }
         Pattern::QueryCall { name, args: _, .. } => {
-            if name_matches(name, target)
+            if target.matches(name, Role::Other)
                 && let Some(s) = name.span {
                     out.push(s);
                 }
         }
         Pattern::Inverse { property, object, .. } => {
-            if name_matches(property, target)
+            if target.matches(property, Role::Property)
                 && let Some(s) = property.span {
                     out.push(s);
                 }
@@ -541,7 +594,7 @@ fn collect_pattern(p: &Pattern, target: &str, out: &mut Vec<Span>) {
         }
         Pattern::PathTriple { path, object, .. } => {
             for property in path.names() {
-                if name_matches(property, target)
+                if target.matches(property, Role::Property)
                     && let Some(s) = property.span {
                         out.push(s);
                     }
@@ -551,21 +604,21 @@ fn collect_pattern(p: &Pattern, target: &str, out: &mut Vec<Span>) {
     }
 }
 
-fn collect_constraint_block(cb: &ConstraintBlock, target: &str, out: &mut Vec<Span>) {
+fn collect_constraint_block(cb: &ConstraintBlock, target: Target, out: &mut Vec<Span>) {
     for c in &cb.constraints {
         match c {
             Constraint::TypeIs { type_ref, .. } => {
                 collect_type_ref(type_ref, target, out);
             }
             Constraint::PropertyValue { property, value, .. } => {
-                if name_matches(property, target)
+                if target.matches(property, Role::Property)
                     && let Some(s) = property.span {
                         out.push(s);
                     }
                 collect_object(value, target, out);
             }
             Constraint::PropertyConstraint { property, block, .. } => {
-                if name_matches(property, target)
+                if target.matches(property, Role::Property)
                     && let Some(s) = property.span {
                         out.push(s);
                     }
@@ -573,14 +626,14 @@ fn collect_constraint_block(cb: &ConstraintBlock, target: &str, out: &mut Vec<Sp
             }
             Constraint::Comparison { .. } => {}
             Constraint::Inverse { property, value, .. } => {
-                if name_matches(property, target)
+                if target.matches(property, Role::Property)
                     && let Some(s) = property.span {
                         out.push(s);
                     }
                 collect_object(value, target, out);
             }
             Constraint::InverseNested { property, block, .. } => {
-                if name_matches(property, target)
+                if target.matches(property, Role::Property)
                     && let Some(s) = property.span {
                         out.push(s);
                     }
@@ -590,11 +643,11 @@ fn collect_constraint_block(cb: &ConstraintBlock, target: &str, out: &mut Vec<Sp
     }
 }
 
-fn collect_query(q: &QueryDef, target: &str, out: &mut Vec<Span>) {
+fn collect_query(q: &QueryDef, target: Target, out: &mut Vec<Span>) {
     collect_query_clauses(&q.body.clauses, target, out);
 }
 
-fn collect_query_clauses(clauses: &[QueryClause], target: &str, out: &mut Vec<Span>) {
+fn collect_query_clauses(clauses: &[QueryClause], target: Target, out: &mut Vec<Span>) {
     for clause in clauses {
         match clause {
             QueryClause::Composition(qc) => collect_composition(qc, target, out),
@@ -608,7 +661,7 @@ fn collect_query_clauses(clauses: &[QueryClause], target: &str, out: &mut Vec<Sp
     }
 }
 
-fn collect_subject_pattern(sp: &SubjectPattern, target: &str, out: &mut Vec<Span>) {
+fn collect_subject_pattern(sp: &SubjectPattern, target: Target, out: &mut Vec<Span>) {
     if let Some(tr) = &sp.type_ref {
         collect_type_ref(tr, target, out);
     }
@@ -617,31 +670,31 @@ fn collect_subject_pattern(sp: &SubjectPattern, target: &str, out: &mut Vec<Span
     }
 }
 
-fn collect_subject_block(sb: &SubjectBlock, target: &str, out: &mut Vec<Span>) {
+fn collect_subject_block(sb: &SubjectBlock, target: Target, out: &mut Vec<Span>) {
     for pp in &sb.properties {
         collect_property_pattern(pp, target, out);
     }
 }
 
-fn collect_existence_block(eb: &ExistenceBlock, target: &str, out: &mut Vec<Span>) {
+fn collect_existence_block(eb: &ExistenceBlock, target: Target, out: &mut Vec<Span>) {
     collect_query_clauses(&eb.clauses, target, out);
 }
 
-fn collect_aggregation(aq: &AggregationQuery, target: &str, out: &mut Vec<Span>) {
+fn collect_aggregation(aq: &AggregationQuery, target: Target, out: &mut Vec<Span>) {
     collect_query_clauses(&aq.sub_clauses, target, out);
 }
 
-fn collect_inverse_triple(it: &InverseTriple, target: &str, out: &mut Vec<Span>) {
-    if name_matches(&it.property, target)
+fn collect_inverse_triple(it: &InverseTriple, target: Target, out: &mut Vec<Span>) {
+    if target.matches(&it.property, Role::Property)
         && let Some(s) = it.property.span {
             out.push(s);
         }
     collect_object(&it.object, target, out);
 }
 
-fn collect_property_pattern(pp: &PropertyPattern, target: &str, out: &mut Vec<Span>) {
+fn collect_property_pattern(pp: &PropertyPattern, target: Target, out: &mut Vec<Span>) {
     let push_property = |property: &rowl::ast::QualifiedName, out: &mut Vec<Span>| {
-        if name_matches(property, target)
+        if target.matches(property, Role::Property)
             && let Some(s) = property.span {
                 out.push(s);
             }
@@ -671,8 +724,8 @@ fn collect_property_pattern(pp: &PropertyPattern, target: &str, out: &mut Vec<Sp
     }
 }
 
-fn collect_disj_branch(b: &DisjBranch, target: &str, out: &mut Vec<Span>) {
-    if name_matches(&b.property, target)
+fn collect_disj_branch(b: &DisjBranch, target: Target, out: &mut Vec<Span>) {
+    if target.matches(&b.property, Role::Property)
         && let Some(s) = b.property.span {
             out.push(s);
         }
@@ -681,11 +734,11 @@ fn collect_disj_branch(b: &DisjBranch, target: &str, out: &mut Vec<Span>) {
 
 /// An object position can hold a nested constraint block *or* a named constant
 /// (`status OVERDUE`) — the latter is how `one of:` individuals are referenced.
-fn collect_object(o: &Object, target: &str, out: &mut Vec<Span>) {
+fn collect_object(o: &Object, target: Target, out: &mut Vec<Span>) {
     match o {
         Object::Constraint { block } => collect_constraint_block(block, target, out),
         Object::Constant { value, span } => {
-            if name_matches(value, target)
+            if target.matches(value, Role::Other)
                 && let Some(s) = value.span.or(*span) {
                     out.push(s);
                 }
@@ -694,18 +747,18 @@ fn collect_object(o: &Object, target: &str, out: &mut Vec<Span>) {
     }
 }
 
-fn collect_composition(qc: &QueryComposition, target: &str, out: &mut Vec<Span>) {
-    if name_matches(&qc.query_name, target)
+fn collect_composition(qc: &QueryComposition, target: Target, out: &mut Vec<Span>) {
+    if target.matches(&qc.query_name, Role::Other)
         && let Some(s) = qc.span {
             out.push(s);
         }
 }
 
-fn collect_then(then: &ThenBlock, target: &str, out: &mut Vec<Span>) {
+fn collect_then(then: &ThenBlock, target: Target, out: &mut Vec<Span>) {
     for item in &then.items {
         match item {
             ThenItem::AssertionTyping { typing, span, .. } => {
-                if name_matches(typing, target)
+                if target.matches(typing, Role::Type)
                     && let Some(s) = span {
                         out.push(*s);
                     }
@@ -714,7 +767,7 @@ fn collect_then(then: &ThenBlock, target: &str, out: &mut Vec<Span>) {
                 collect_rule(rule, target, out);
             }
             ThenItem::AssertionTriple { assertion, .. } => {
-                if name_matches(&assertion.property, target)
+                if target.matches(&assertion.property, Role::Property)
                     && let Some(s) = assertion.property.span {
                         out.push(s);
                     }
@@ -748,6 +801,22 @@ mod tests {
             refs.len(),
             refs
         );
+    }
+
+    #[test]
+    fn kind_splits_a_concept_and_a_property_sharing_a_name() {
+        use crate::SymbolKind;
+        let src = "concept Tag\nproperty Tag: Tag -> Tag\nproperty more\n  sub Tag\nrule r:\n  match:\n    ?x a Tag\n    ?x Tag ?y\n  then:\n    ?y a Tag\nfact t1 a Tag\n  Tag t1\n";
+        let file = parse(src);
+        let all = find_references_in_file(&file, "Tag").len();
+        let concept = find_references_in_file_of_kind(&file, "Tag", &SymbolKind::Concept).len();
+        let property = find_references_in_file_of_kind(&file, "Tag", &SymbolKind::Property).len();
+        // Domain, range, both `a Tag` in the rule, the fact type.
+        assert_eq!(concept, 5);
+        // `sub of`, the match triple, the fact assertion.
+        assert_eq!(property, 3);
+        // The `t1` object value is an individual, neither kind.
+        assert_eq!(all, concept + property);
     }
 
     #[test]
