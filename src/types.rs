@@ -11,6 +11,8 @@
 //! - **S004** The `p` of a `with p: …` restriction is not a declared property.
 //! - **S014** A property domain or range given twice (one-line form + body
 //!   line, or two body lines).
+//! - **S019** Two `has` fields of the same name (one property) giving
+//!   different `@iri_name <IRI>`.
 
 use dolfin_diagnostic::{Diagnostic, DiagnosticBuilder, DiagnosticCode};
 use rowl::{Cardinality, Declaration, OntologyFile, PropertyAxiom, PropertyDef, TypeRef, error::Span};
@@ -20,6 +22,7 @@ use crate::index::{SymbolIndex, SymbolKind};
 /// Run all type-level checks and return diagnostics.
 pub fn check_types(file: &OntologyFile, index: &SymbolIndex) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
+    check_field_iris_agree(file, &mut diags);
 
     for decl in &file.declarations {
         let type_refs: Vec<&TypeRef> = match decl {
@@ -148,6 +151,29 @@ fn check_restrictions(t: &TypeRef, file: &OntologyFile, index: &SymbolIndex, dia
     }
     for m in t.operands() {
         check_restrictions(m, file, index, diags);
+    }
+}
+
+/// **S019**: every `has` of one name in a file is one property, so all the
+/// `@iri_name` they give must agree; each differing one is reported.
+fn check_field_iris_agree(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
+    let mut first: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for decl in &file.declarations {
+        let Declaration::Concept(c) = decl else { continue };
+        for h in &c.has_declarations {
+            let Some(iri) = &h.iri_name else { continue };
+            let seen = *first.entry(h.name.as_str()).or_insert(iri.as_str());
+            if seen != iri.as_str() {
+                diags.push(
+                    DiagnosticBuilder::error(
+                        DiagnosticCode::CONFLICTING_FIELD_IRI,
+                        format!("field `{}` already has the IRI <{seen}>: all fields of one name are one property", h.name),
+                    )
+                    .span_opt(h.span.map(Into::into))
+                    .build(),
+                );
+            }
+        }
     }
 }
 

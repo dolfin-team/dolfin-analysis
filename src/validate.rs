@@ -908,7 +908,7 @@ fn collect_expr_vars(expr: &Expr, out: &mut HashSet<String>) {
             collect_expr_vars(right, out);
         }
         Expr::UnaryOp { operand, .. } => collect_expr_vars(operand, out),
-        Expr::Literal { .. } => {}
+        Expr::Literal { .. } | Expr::Now { .. } | Expr::Focus { .. } => {}
     }
 }
 
@@ -980,7 +980,7 @@ fn check_then_expr(expr: &Expr, bound: &HashSet<String>, ctx: &str, diags: &mut 
             check_then_expr(right, bound, ctx, diags);
         }
         Expr::UnaryOp { operand, .. } => check_then_expr(operand, bound, ctx, diags),
-        Expr::Literal { .. } => {}
+        Expr::Literal { .. } | Expr::Now { .. } | Expr::Focus { .. } => {}
     }
 }
 
