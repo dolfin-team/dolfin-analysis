@@ -123,7 +123,7 @@ impl TypeGraph {
                 .flat_map(|&p| idx.range(p))
                 .filter_map(|v| match v {
                     ValueType::Class(c) => Some(*c),
-                    ValueType::Primitive(_) | ValueType::Quantity => None,
+                    ValueType::Primitive(_) | ValueType::Quantity(_) => None,
                 })
                 .collect();
             self.narrow(idx, m, &range);
@@ -272,7 +272,7 @@ fn check(idx: &TypeIndex, t: &Typing, p: PropId, value: AssertedValue, all: &[As
 fn value_fits(value: AssertedValue, range: &[ValueType]) -> bool {
     // ponytail: a quantity range accepts anything, as it did while unresolved;
     // check literal kinds against it once facts carry a quantity kind.
-    if range.contains(&ValueType::Quantity) {
+    if range.iter().any(|v| matches!(v, ValueType::Quantity(_))) {
         return true;
     }
     match value {

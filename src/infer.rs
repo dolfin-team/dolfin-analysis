@@ -35,8 +35,9 @@ pub enum ValueType {
     Class(ClassId),
     Primitive(PrimitiveKind),
     /// A `quantity(...)` literal: a range naming a well-known dimension
-    /// (`unit.Length`, `Mass`, …) that no concept in the package declares.
-    Quantity,
+    /// (`unit.Length`, `Mass`, …) that no concept in the package declares;
+    /// holds that dimension's name (`dolfin_units::dimension_names`).
+    Quantity(&'static str),
 }
 
 /// Constraint on how a concept's instances use one property, merged over the
@@ -321,7 +322,7 @@ impl<'a> Scope<'a> {
             .into_iter()
             .filter_map(|v| match v {
                 ValueType::Class(c) => Some(c),
-                ValueType::Primitive(_) | ValueType::Quantity => None,
+                ValueType::Primitive(_) | ValueType::Quantity(_) => None,
             })
             .collect()
     }
@@ -330,8 +331,9 @@ impl<'a> Scope<'a> {
         match t {
             TypeRef::Named { name, .. } => {
                 let ids = self.resolve(classes, name);
-                if ids.is_empty() && dolfin_units::named_dimension(&name.last()).is_some() {
-                    return vec![ValueType::Quantity];
+                let last = name.last();
+                if let Some(dim) = dolfin_units::dimension_names().find(|d| ids.is_empty() && d.eq_ignore_ascii_case(&last)) {
+                    return vec![ValueType::Quantity(dim)];
                 }
                 ids.into_iter().map(ValueType::Class).collect()
             }

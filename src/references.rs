@@ -564,6 +564,12 @@ fn collect_pattern(p: &Pattern, target: Target, out: &mut Vec<Span>) {
         Pattern::Type { type_ref, .. } => {
             collect_type_ref(type_ref, target, out);
         }
+        Pattern::Aggregate { patterns, .. } => {
+            for inner in patterns {
+                collect_pattern(inner, target, out);
+            }
+        }
+        Pattern::Filter { block, .. } => collect_constraint_block(block, target, out),
         Pattern::Quantified { patterns, constraint, .. } => {
             for inner in patterns {
                 collect_pattern(inner, target, out);

@@ -832,6 +832,7 @@ fn check_rule(
     for pattern in &r.match_block.patterns {
         check_rule_pattern(pattern, index, ctx, diags);
     }
+    check_rule_aggregates(&r.match_block.patterns, outer_bound, ctx, diags);
     for item in &r.then_block.items {
         match item {
             ThenItem::AssertionTriple { assertion, .. } => {
@@ -874,6 +875,82 @@ fn collect_pattern_vars(pattern: &Pattern, out: &mut HashSet<String>) {
                 collect_query_arg_vars(arg, out);
             }
         }
+        // Only the computed value leaves the block: an inner-only variable
+        // has no single value per row (shared ones are bound above it).
+        Pattern::Aggregate { result_var, .. } => {
+            out.insert(result_var.clone());
+        }
+        Pattern::Filter { variable, block, .. } => {
+            out.insert(variable.clone());
+            collect_block_vars(block, out);
+        }
+    }
+}
+
+// ── Rule aggregates: the aggregated variable and the result's binding order ───
+
+/// Per aggregate in `patterns` (top level, where the grammar allows them):
+/// its aggregated variable is bound inside its block, and its result is
+/// not used by an earlier line, inside its own block, or by an enclosing
+/// rule (`outer`).
+fn check_rule_aggregates(
+    patterns: &[Pattern],
+    outer: &HashSet<String>,
+    ctx: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut before = outer.clone();
+    // What the N3 output binds outside every aggregate (irukame's
+    // `rule_outer_vars`): a `count` there is retox's distinct count only when
+    // its variable is the block's one local variable.
+    let mut top = outer.clone();
+    for p in patterns.iter().filter(|p| !matches!(p, Pattern::Aggregate { .. } | Pattern::Quantified { .. } | Pattern::Filter { .. })) {
+        collect_pattern_vars(p, &mut top);
+    }
+    for pattern in patterns {
+        if let Pattern::Aggregate { kind, input_var, result_var, patterns: inner, span, .. } = pattern {
+            let mut inside = HashSet::new();
+            for p in inner {
+                collect_pattern_vars(p, &mut inside);
+            }
+            let err = |msg: String| {
+                DiagnosticBuilder::error(DiagnosticCode::UNBOUND_VARIABLE, msg).span_opt(span.map(Into::into)).build()
+            };
+            if !inside.contains(input_var) {
+                diags.push(err(format!(
+                    "aggregated variable `{input_var}` in {ctx} is not bound inside its aggregate block"
+                )));
+            }
+            if before.contains(result_var) || inside.contains(result_var) {
+                diags.push(err(format!(
+                    "aggregate result `{result_var}` in {ctx} is used before the aggregate line binds it; use it only on later lines and in `then:`"
+                )));
+            }
+            // ponytail: a `[ … ]` inside the block is a local node too (the N3
+            // output refuses it); only plain triple/type lines are read here.
+            let local = inside.iter().any(|v| v != input_var && !top.contains(v))
+                || inner.iter().any(|p| match p {
+                    Pattern::Triple { subject, object, .. } => {
+                        matches!(subject, Subject::Constraint { .. }) || matches!(object, Object::Constraint { .. })
+                    }
+                    Pattern::Type { subject, .. } => matches!(subject, Subject::Constraint { .. }),
+                    _ => true,
+                });
+            if kind.n3_reader(local).is_none() {
+                diags.push(
+                    DiagnosticBuilder::warning(
+                        DiagnosticCode::N3_NOT_EMITTED,
+                        format!(
+                            "`{} {input_var}` in {ctx} has no N3 encoding: the rule runs as SHACL-AF only (validation), not in N3/retox reasoning or Agrafe SPARQL queries",
+                            kind.keyword()
+                        ),
+                    )
+                    .span_opt(span.map(Into::into))
+                    .build(),
+                );
+            }
+        }
+        collect_pattern_vars(pattern, &mut before);
     }
 }
 
@@ -1060,6 +1137,12 @@ fn check_rule_pattern(
                 check_property_qname(property, index, ctx, diags);
             }
         }
+        Pattern::Aggregate { patterns, .. } => {
+            for p in patterns {
+                check_rule_pattern(p, index, ctx, diags);
+            }
+        }
+        Pattern::Filter { block, .. } => check_constraint_block(block, index, ctx, diags),
         Pattern::Type { .. } | Pattern::QueryCall { .. } => {}
     }
 }

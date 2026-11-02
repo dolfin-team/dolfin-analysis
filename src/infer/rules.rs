@@ -209,6 +209,18 @@ impl<'a> Builder<'a> {
                 self.subject(subject);
                 self.object(object);
             }
+            // The block's nodes are typed like any match line; the result is
+            // a plain value node, typed by where later lines and `then:` use it.
+            Pattern::Aggregate { patterns, .. } => {
+                for p in patterns {
+                    self.pattern(p);
+                }
+            }
+            // `?v [ … ]` constrains the node of `?v` like a `[ … ]` object.
+            Pattern::Filter { variable, block, .. } => {
+                let v = self.var(variable);
+                self.constrain(v, block);
+            }
             // Not rendered in N3 either.
             Pattern::Quantified { .. } | Pattern::QueryCall { .. } => {}
         }
@@ -269,6 +281,12 @@ impl<'a> Builder<'a> {
 
     fn block(&mut self, block: &ConstraintBlock) -> NodeId {
         let n = self.anonymous(block.span.as_ref().map(|s| s.start.offset));
+        self.constrain(n, block);
+        n
+    }
+
+    /// Asserts `block`'s constraints on node `n`.
+    fn constrain(&mut self, n: NodeId, block: &ConstraintBlock) {
         for c in &block.constraints {
             match c {
                 Constraint::TypeIs { type_ref, .. } => {
@@ -295,7 +313,6 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        n
     }
 }
 
@@ -338,6 +355,37 @@ mod tests {
             unreachable!()
         };
         assert_eq!(pick(rg.block_node(block)), Some("animal.name"));
+    }
+
+    /// Aggregate block lines are typed like any match line, and `then:`
+    /// may write the result as a value (`?o pet_count ?n`).
+    #[test]
+    fn aggregate_rule_nodes_are_typed() {
+        let files: Vec<(QualifiedName, OntologyFile)> = [
+            ("person", "concept Owner:\n  has pet_count: int\n  has name: string\n"),
+            ("animal", "concept Pet:\n  has owner: person.Owner\n  has name: string\n"),
+            (
+                "ex",
+                "rule r:\n  match:\n    ?o a person.Owner\n    count ?p as ?n\n      ?p a animal.Pet\n      ?p owner ?o\n    ?n [ > 1 ]\n  then:\n    ?o pet_count ?n\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(ns, src)| {
+            let r = parse_ontology(src);
+            (QualifiedName::from_single(ns.to_owned()), r.ontology.clone().unwrap_or_else(|| panic!("{:?}", r.errors())))
+        })
+        .collect();
+        let idx = TypeIndex::build(files.iter().map(|(ns, f)| (ns, f)));
+        let facts = FactGraph::build(&idx, files.iter().map(|(ns, f)| (ns, f)));
+        let (ex, file) = (&files[2].0, &files[2].1);
+        let Declaration::Rule(rule) = &file.declarations[0] else { unreachable!() };
+        let rg = RuleGraph::build(&idx, &facts, ex, file, &rule.match_block.patterns, &rule.then_block.items);
+
+        let name = idx.props_for(ex, file, &QualifiedName::from_single("name".to_owned()));
+        let pick = |n: Option<NodeId>| pick_prop(&idx, n.map(|n| rg.graph.node(n)), &name).map(|p| idx.prop_name(p));
+        assert_eq!(pick(rg.var_node("?p")), Some("animal.name"));
+        assert_eq!(pick(rg.var_node("?o")), Some("person.name"));
+        assert!(rg.var_node("?n").is_some());
     }
 
     #[test]
