@@ -36,7 +36,9 @@ pub enum ValueType {
     Primitive(PrimitiveKind),
     /// A `quantity(...)` literal: a range naming a well-known dimension
     /// (`unit.Length`, `Mass`, …) that no concept in the package declares;
-    /// holds that dimension's name (`dolfin_units::dimension_names`).
+    /// holds that dimension's name: `dolfin_units::dimension_names` (`Mass`)
+    /// for a legacy range, the lowercase built-in (`mass`) for a quantity
+    /// datatype. Compare it case-insensitively (`named_dimension` does).
     Quantity(&'static str),
 }
 
@@ -337,6 +339,7 @@ impl<'a> Scope<'a> {
                 }
                 ids.into_iter().map(ValueType::Class).collect()
             }
+            TypeRef::Primitive { kind: PrimitiveKind::Quantity(q), .. } => vec![ValueType::Quantity(q.name())],
             TypeRef::Primitive { kind, .. } => vec![ValueType::Primitive(*kind)],
             // ponytail: an intersection flattens to its members' union — an
             // over-approximation, fine for advisory completion.
@@ -539,6 +542,13 @@ property badge: at most 2 Employee -> string
         assert_eq!(names(&idx, idx.domain(hr_name).iter().copied()), set(&["hr.Agent", "hr.Company"]));
         assert_eq!(idx.range(hr_name), &[ValueType::Primitive(PrimitiveKind::String)]);
         assert!(!idx.applicable_props(idx.class_id("crm.Company").unwrap()).contains(&hr_name));
+    }
+
+    #[test]
+    fn quantity_type_range_is_a_quantity_value() {
+        let idx = build(&[("t", "concept A:\n  has weight: mass\n  has old: Mass\n")]);
+        assert_eq!(idx.range(idx.prop_id("t.weight").unwrap()), &[ValueType::Quantity("mass")]);
+        assert!(matches!(idx.range(idx.prop_id("t.old").unwrap()), [ValueType::Quantity(n)] if n.eq_ignore_ascii_case("mass")));
     }
 
     #[test]

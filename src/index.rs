@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dolfin_units::Dimensions;
-use rowl::{AliasDecl, ConceptDef, Declaration, FactDef, ImportedOntology, OntologyFile, PrefixDecl, PropertyDef, QualifiedName, QueryDef, RuleDef, TypeRef, UnitDef, error::Span};
+use rowl::{AliasDecl, ConceptDef, Declaration, FactDef, ImportedOntology, OntologyFile, PrefixDecl, PrimitiveKind, PropertyDef, QualifiedName, QueryDef, RuleDef, TypeRef, UnitDef, error::Span};
 use rowl::comment::{Comment, CommentMap};
 
 use crate::infer::TypeIndex;
@@ -271,9 +271,6 @@ impl FileSymbols {
     }
 }
 
-/// If `type_ref` is a named reference whose last name segment matches a
-/// well-known physical dimension (`unit.Mass`, `Speed`, …), the dimension it
-/// denotes.
 /// `property p: D → R`, an absent side shown as `Thing` (anything);
 /// `property p` when neither side is given.
 fn property_detail(p: &PropertyDef) -> String {
@@ -285,11 +282,17 @@ fn property_detail(p: &PropertyDef) -> String {
     format!("property {}: {} → {}", p.name.get(), side(d), side(r))
 }
 
+/// The physical dimension a field/range type denotes: a built-in quantity
+/// type (`mass`, `speed`, …), `duration` (T¹, so it combines like any time
+/// quantity: `length / duration` = `speed`), or, legacy, a named reference
+/// whose last segment is a well-known dimension (`unit.Mass`, `Speed`, …).
 fn dimension_of(type_ref: &TypeRef) -> Option<Dimensions> {
-    let TypeRef::Named { name, .. } = type_ref else {
-        return None;
-    };
-    dolfin_units::named_dimension(&name.last())
+    match type_ref {
+        TypeRef::Primitive { kind: PrimitiveKind::Quantity(q), .. } => Some(q.dimensions()),
+        TypeRef::Primitive { kind: PrimitiveKind::Duration, .. } => dolfin_units::builtin_dimension_type("duration"),
+        TypeRef::Named { name, .. } => dolfin_units::named_dimension(&name.last()),
+        _ => None,
+    }
 }
 
 // ── SymbolIndex ───────────────────────────────────────────────────────────────

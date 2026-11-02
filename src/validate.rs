@@ -52,7 +52,8 @@ pub fn validate(
 }
 
 /// **S008** — a `quantity(...)` value assigned to a dimension-typed property
-/// (e.g. `has weight: unit.Mass`) must have a compatible dimension; a bare
+/// (e.g. `has weight: mass`, legacy `unit.Mass`; `duration` is T¹) must have a
+/// compatible dimension (`duration(...)` counts as T¹); a bare
 /// number on such a property is also an error. Properties with no known
 /// dimension (an ordinary `float`, or a `TypeRef::Named` that isn't a
 /// recognised dimension) are not checked here.
@@ -113,39 +114,34 @@ fn check_dimension_value(
         return;
     };
     let expected_label = dimension_label(expected);
-    match lit {
+    let found = match lit {
         Literal::Quantity { .. } => {
             // A malformed quantity is already reported as S007 (INVALID_QUANTITY);
             // don't pile on a second diagnostic for the same literal.
             let Some(Ok(q)) = lit.resolve_quantity_with(units) else { return };
-            if !q.dimensions.is_compatible_with(expected) {
-                let found_label = dimension_label(&q.dimensions);
-                diags.push(
-                    DiagnosticBuilder::error(
-                        DiagnosticCode::DIMENSION_MISMATCH,
-                        format!(
-                            "dimension mismatch: `{property_name}` expects a {expected_label} quantity, found {found_label}"
-                        ),
-                    )
-                    .span_opt(span.map(Into::into))
-                    .build(),
-                );
+            if q.dimensions.is_compatible_with(expected) {
+                return;
             }
+            dimension_label(&q.dimensions)
         }
-        Literal::Int { .. } | Literal::Float { .. } => {
-            diags.push(
-                DiagnosticBuilder::error(
-                    DiagnosticCode::DIMENSION_MISMATCH,
-                    format!(
-                        "dimension mismatch: `{property_name}` expects a {expected_label} quantity, found a bare number"
-                    ),
-                )
-                .span_opt(span.map(Into::into))
-                .build(),
-            );
+        Literal::Int { .. } | Literal::Float { .. } => "a bare number".to_string(),
+        // `duration(...)` is a T¹ quantity: fine wherever time is expected.
+        Literal::Temporal { kind: rowl::TemporalKind::Duration, .. } => {
+            if dolfin_units::builtin_dimension_type("duration").as_ref() == Some(expected) {
+                return;
+            }
+            "a duration".to_string()
         }
-        _ => {}
-    }
+        _ => return,
+    };
+    diags.push(
+        DiagnosticBuilder::error(
+            DiagnosticCode::DIMENSION_MISMATCH,
+            format!("dimension mismatch: `{property_name}` expects a {expected_label} quantity, found {found}"),
+        )
+        .span_opt(span.map(Into::into))
+        .build(),
+    );
 }
 
 /// `Mass` for a well-known dimension, else the canonical string (`L1.M1.T-2`).
@@ -1807,6 +1803,69 @@ fact rex a Animal
   weight 45
 ";
         assert_eq!(dimension_diags(src).len(), 1);
+    }
+
+    // ── quantity datatypes (`has weight: mass`) ─────────────────────────────
+
+    fn dim(src: &str, prop: &str) -> Option<dolfin_units::Dimensions> {
+        make_index(&parse(src)).get(prop).and_then(|s| s.dimension.clone())
+    }
+
+    #[test]
+    fn quantity_type_and_legacy_name_give_same_dimension() {
+        let mass = dolfin_units::builtin_dimension_type("mass");
+        assert!(mass.is_some());
+        assert_eq!(dim("concept A:\n  has weight: mass\n", "weight"), mass);
+        assert_eq!(dim("concept A:\n  has weight: Mass\n", "weight"), mass);
+        assert_eq!(dim("concept Mass\nconcept A:\n  has weight: unit.Mass\n", "weight"), mass);
+        assert_eq!(dim("property weight: A -> mass\nconcept A\n", "weight"), mass);
+        // A field named like its type.
+        assert_eq!(dim("concept A:\n  has length: length\n", "length"), dolfin_units::builtin_dimension_type("length"));
+    }
+
+    #[test]
+    fn duration_type_is_t1_in_unit_algebra() {
+        // `length / duration` = `speed`: `duration` is the T¹ dimension.
+        let src = "concept A:\n  has l: length\n  has d: duration\n";
+        let (l, d) = (dim(src, "l").unwrap(), dim(src, "d").unwrap());
+        assert_eq!(Some(l.divide(&d)), dolfin_units::builtin_dimension_type("speed"));
+    }
+
+    #[test]
+    fn lowercase_quantity_types_resolve() {
+        let src = "concept A:\n  has weight: mass\n  has length: length\n  has top: speed\n  has d: duration\n";
+        let file = parse(src);
+        let index = make_index(&file);
+        let resolved = make_resolved(&file, &index);
+        let diags = validate(&file, &index, &resolved);
+        assert!(diags.is_empty(), "expected no diagnostic, got: {diags:?}");
+        assert!(resolved.unresolved().next().is_none());
+    }
+
+    const MASS_FIELD: &str = "concept A:\n  has weight: mass\nfact x a A\n  weight ";
+
+    #[test]
+    fn quantity_type_field_checks_dimension() {
+        assert!(dimension_diags(&format!("{MASS_FIELD}quantity(3 kg)\n")).is_empty());
+        assert_eq!(dimension_diags(&format!("{MASS_FIELD}quantity(3 m)\n")).len(), 1);
+        assert_eq!(dimension_diags(&format!("{MASS_FIELD}3\n")).len(), 1);
+        assert_eq!(dimension_diags(&format!("{MASS_FIELD}duration(20 min)\n")).len(), 1);
+    }
+
+    #[test]
+    fn duration_field_accepts_time_quantities() {
+        let d = |v: &str| dimension_diags(&format!("concept A:\n  has d: duration\nfact x a A\n  d {v}\n"));
+        assert!(d("duration(20 min)").is_empty());
+        assert!(d("quantity(20 min)").is_empty());
+        let diags = d("quantity(5 kg)");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("`d` expects a duration quantity"), "{}", diags[0].message);
+    }
+
+    #[test]
+    fn legacy_time_field_accepts_duration_literal() {
+        let src = "concept A:\n  has d: Time\nfact x a A\n  d duration(20 min)\n";
+        assert!(dimension_diags(src).is_empty());
     }
 
     #[test]
