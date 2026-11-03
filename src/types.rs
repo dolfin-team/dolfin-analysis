@@ -79,6 +79,7 @@ pub fn check_types(file: &OntologyFile, index: &SymbolIndex) -> Vec<Diagnostic> 
             // parent, a property domain, a declared cardinality range), and a
             // mapping declares no type. Its `to:` templates are instance data;
             // their names are checked by `validate::validate_mappings`.
+            Declaration::Export(_) => {}
             Declaration::Mapping(_) => {}
         }
     }

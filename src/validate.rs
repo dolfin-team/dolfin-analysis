@@ -44,6 +44,7 @@ pub fn validate(
     let (units, _) = crate::units::build_registry_from_units(index.units());
     validate_facts(file, index, &mut diags);
     validate_mappings(file, index, &mut diags);
+    validate_exports(file, index, &mut diags);
     validate_queries(file, index, &units, &mut diags);
     validate_rules(file, index, &mut diags);
     check_temporals(file, &units, &mut diags);
@@ -274,7 +275,7 @@ fn check_duplicates(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
         // templates are perfectly legal (spec §2 allows several templates; two
         // blocks are just the multi-file spelling of that).
         // Alias clashes are checked by alias resolution (imports P1), not here.
-        if matches!(decl, Declaration::Mapping(_) | Declaration::Alias(_)) {
+        if matches!(decl, Declaration::Mapping(_) | Declaration::Export(_) | Declaration::Alias(_)) {
             continue;
         }
         let (name, span) = decl_name_span(decl);
@@ -582,6 +583,162 @@ fn validate_mappings(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<D
     }
 }
 
+// ── Export validation (Export-Plan §2) ───────────────────────────────────────
+
+/// The `export` checks the grammar cannot make (`header row` and `from:`
+/// without `map:` are parse errors). Duplicate targets are compared within
+/// the file: the validator sees one file at a time.
+fn validate_exports(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diagnostic>) {
+    use rowl::ast::ExportSource;
+    let mut targets: HashMap<(String, Option<String>), ()> = HashMap::new();
+    for decl in &file.declarations {
+        let Declaration::Export(e) = decl else { continue };
+        let err = |code: DiagnosticCode, msg: String, span: Option<rowl::error::Span>| {
+            DiagnosticBuilder::error(code, msg).span_opt(span.or(e.span).map(Into::into)).build()
+        };
+        let fmt = e.format.to_ascii_lowercase();
+        let is_sheet = fmt == "xlsx" || fmt == "ods";
+
+        // S021 / S022 / S023: the source and the columns it feeds
+        let returned: Option<Vec<String>> = match &e.source {
+            ExportSource::Named(q) => {
+                if let Some(c) = e.columns.iter().find(|c| c.order.is_some() || c.distinct) {
+                    diags.push(err(
+                        DiagnosticCode::EXPORT_MODIFIER_ON_NAMED,
+                        format!("`order` / `distinct` on `{}` belong to the `return` of query `{}`", c.header, q.full()),
+                        c.span,
+                    ));
+                }
+                if e.limit.is_some() {
+                    diags.push(err(
+                        DiagnosticCode::EXPORT_MODIFIER_ON_NAMED,
+                        format!("`limit` belongs to the `return` of query `{}`", q.full()),
+                        e.map_span,
+                    ));
+                }
+                if q.is_prefixed || crate::resolve::decided_by_alias_or_import(q, file, index) {
+                    None // an imported query: its return columns are not known here
+                } else {
+                    match index.get(&q.full()).or_else(|| index.get(&q.last())) {
+                        Some(sym) if sym.kind == SymbolKind::Query => index.query_def(sym).and_then(|def| match &def.body.return_block {
+                            // the returned variables, not their labels
+                            Some(ret) => Some(ret.columns.iter().map(|c| c.var.clone()).collect()),
+                            None => dolfin_query::result_columns(def, &index.query_defs().collect::<Vec<_>>()).ok(),
+                        }),
+                        _ => {
+                            diags.push(err(
+                                DiagnosticCode::EXPORT_UNKNOWN_QUERY,
+                                format!("`{}` is not a query of this package or its imports", q.full()),
+                                q.span.or(e.source_span),
+                            ));
+                            None
+                        }
+                    }
+                }
+            }
+            ExportSource::Inline { clauses, group_by } => {
+                let def = rowl::ast::QueryDef {
+                    name: String::new(),
+                    body: rowl::ast::QueryBody { clauses: clauses.clone(), group_by: group_by.clone(), return_block: None, span: None },
+                    span: None,
+                    name_span: None,
+                };
+                dolfin_query::result_columns(&def, &index.query_defs().collect::<Vec<_>>()).ok()
+            }
+        };
+        if let Some(returned) = returned {
+            for c in &e.columns {
+                if !returned.iter().any(|v| v.strip_prefix('?') == Some(c.var.as_str())) {
+                    let what = match &e.source {
+                        ExportSource::Named(q) => format!("not returned by query `{}`", q.full()),
+                        ExportSource::Inline { .. } => "not bound in `from:`".to_string(),
+                    };
+                    diags.push(err(DiagnosticCode::EXPORT_UNBOUND_COLUMN, format!("?{} is {what}", c.var), c.span));
+                }
+            }
+        }
+
+        // S024: header lines the format does not take
+        if !is_sheet && e.sheet.is_some() {
+            diags.push(err(DiagnosticCode::EXPORT_HEADER_LINE, format!("`sheet` does not apply to {} exports", e.format), e.sheet_span));
+        }
+        if (is_sheet || fmt == "csv") && e.iterator.is_some() {
+            diags.push(err(DiagnosticCode::EXPORT_HEADER_LINE, format!("`for each` does not apply to {} exports", e.format), e.iterator_span));
+        }
+
+        // S027: JSON keys must be plain `$.a.b`, the iterator `$.a.b[*]`
+        if fmt == "jsonpath" {
+            for c in &e.columns {
+                if !rowl::mapping::writable_json_path(&c.header, false) {
+                    diags.push(err(
+                        DiagnosticCode::EXPORT_PATH_NOT_WRITABLE,
+                        format!("\"{}\" is not writable: a JSON export key is a dotted path like \"$.a.b\"", c.header),
+                        c.span,
+                    ));
+                }
+            }
+            if let Some(it) = &e.iterator {
+                if !rowl::mapping::writable_json_path(it, true) {
+                    diags.push(err(
+                        DiagnosticCode::EXPORT_PATH_NOT_WRITABLE,
+                        format!("\"{it}\" is not writable: `for each` takes a dotted path ending in [*], like \"$.a[*]\""),
+                        e.iterator_span,
+                    ));
+                }
+            }
+        }
+
+        // S025 / S026 / S028: the target file
+        let Some(path) = e.target.strip_prefix("export://") else {
+            diags.push(err(
+                DiagnosticCode::EXPORT_BAD_TARGET,
+                format!("an export writes to an `export://` file, not <{}>", e.target),
+                e.target_span,
+            ));
+            continue;
+        };
+        if path.is_empty()
+            || path.starts_with(['/', '\\'])
+            || path.as_bytes().get(1) == Some(&b':')
+            || path.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            diags.push(err(
+                DiagnosticCode::EXPORT_BAD_TARGET,
+                format!("export path `{path}` must be relative and stay inside the export folder (no `..`, no absolute path)"),
+                e.target_span,
+            ));
+            continue;
+        }
+        let key = (path.to_string(), if is_sheet { Some(e.sheet.clone().unwrap_or_default()) } else { None });
+        if targets.insert(key, ()).is_some() {
+            let msg = match &e.sheet {
+                Some(sheet) if is_sheet => format!("another export already writes sheet \"{sheet}\" of `{path}`"),
+                _ if is_sheet => format!("another export already writes the default sheet of `{path}`: give each a `sheet`"),
+                _ => format!("another export already writes `{path}`"),
+            };
+            diags.push(err(DiagnosticCode::EXPORT_DUPLICATE_TARGET, msg, e.target_span));
+        }
+        let want = match fmt.as_str() {
+            "csv" => Some("csv"),
+            "xlsx" => Some("xlsx"),
+            "ods" => Some("ods"),
+            "jsonpath" => Some("json"),
+            _ => None,
+        };
+        let ext = path.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase());
+        if let Some(want) = want.filter(|w| ext.as_deref() != Some(*w)) {
+            diags.push(
+                DiagnosticBuilder::warning(
+                    DiagnosticCode::EXPORT_EXTENSION_MISMATCH,
+                    format!("`{path}` is written as {}: its extension should be `.{want}`", e.format),
+                )
+                .span_opt(e.target_span.or(e.span).map(Into::into))
+                .build(),
+            );
+        }
+    }
+}
+
 fn check_mapping_assertions(
     assertions: &[rowl::ast::MappingAssertion],
     known_ids: &HashSet<&str>,
@@ -655,6 +812,7 @@ fn decl_name_span(decl: &Declaration) -> (&str, Option<rowl::error::Span>) {
         // thing to an identity. Two mappings reading the same CSV are legal
         // (different `to:` templates over one file), so `check_duplicates` must
         // not flag them — see the `Mapping` guard there.
+        Declaration::Export(e) => (e.target.as_str(), e.span),
         Declaration::Mapping(m) => (m.source.as_str(), m.span),
     }
 }
@@ -2412,5 +2570,163 @@ mapping from <package://stops.xlsx> as {format}
     fn prefix_outside_imports_stays_opaque() {
         let src = "prefix <http://other.org/x#> as x\nconcept Boss:\n  sub x:Anything\n";
         assert!(with_hr_import(src).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use rowl::parser::parse_ontology;
+
+    const QUERY: &str = "\
+concept Etudiant:
+  has numero: string
+  has nom: string
+query bulletin:
+  ?e a Etudiant
+    numero ?num
+    nom ?nom
+  return
+    Numero ?num
+    ?nom
+";
+
+    fn diags(src: &str) -> Vec<Diagnostic> {
+        let parsed = parse_ontology(src);
+        let errors = format!("{:?}", parsed.errors());
+        let file = parsed.ontology.unwrap_or_else(|| panic!("parse failed: {errors}"));
+        let index = SymbolIndex::from_file(&file);
+        let resolved = crate::resolve::resolve_file(&file, &index);
+        validate(&file, &index, &resolved)
+    }
+
+    /// The source text each diagnostic of `code` points at.
+    fn at(src: &str, code: DiagnosticCode) -> Vec<String> {
+        diags(src)
+            .into_iter()
+            .filter(|d| d.code == code)
+            .map(|d| {
+                let s = d.span.expect("span");
+                src[s.start.offset..s.end.offset].to_string()
+            })
+            .collect()
+    }
+
+    fn export_codes(src: &str) -> Vec<DiagnosticCode> {
+        diags(src).into_iter().map(|d| d.code).filter(|c| matches!(c, DiagnosticCode::Semantic(21..=28))).collect()
+    }
+
+    fn named(map: &str, to: &str) -> String {
+        format!("{QUERY}\nexport\n  from query bulletin\n{map}  to:\n{to}")
+    }
+
+    #[test]
+    fn clean_named_and_inline_exports() {
+        let src = named("  map:\n    \"Numéro\" as ?num\n    Nom as ?nom as string\n", "    <export://b.xlsx> as XLSX\n    sheet \"S1\"\n");
+        assert_eq!(export_codes(&src), vec![]);
+        let src = format!("{QUERY}\nexport\n  from query bulletin\n  to:\n    <export://b.csv> as CSV\n");
+        assert_eq!(export_codes(&src), vec![]);
+        let src = format!(
+            "{QUERY}\nexport\n  from:\n    ?e a Etudiant\n      nom ?nom\n  map:\n    \"$.nom\" as ?nom\n      order desc\n  to:\n    <export://dir/b.json> as JSONPath\n    for each \"$.etudiants[*]\"\n"
+        );
+        assert_eq!(export_codes(&src), vec![]);
+    }
+
+    #[test]
+    fn unknown_query_s021() {
+        let src = format!("{QUERY}\nexport\n  from query bultin\n  to:\n    <export://b.csv> as CSV\n");
+        assert_eq!(at(&src, DiagnosticCode::EXPORT_UNKNOWN_QUERY), vec!["bultin"]);
+        // a concept is not a query
+        let src = format!("{QUERY}\nexport\n  from query Etudiant\n  to:\n    <export://b.csv> as CSV\n");
+        assert_eq!(at(&src, DiagnosticCode::EXPORT_UNKNOWN_QUERY), vec!["Etudiant"]);
+    }
+
+    #[test]
+    fn unbound_column_s022() {
+        // checked against the returned variable, not the `Numero` label
+        let src = named("  map:\n    Numero as ?Numero\n    N as ?num\n", "    <export://b.csv> as CSV\n");
+        assert_eq!(at(&src, DiagnosticCode::EXPORT_UNBOUND_COLUMN), vec!["Numero as ?Numero"]);
+        let src = format!("{QUERY}\nexport\n  from:\n    ?e a Etudiant\n      nom ?nom\n  map:\n    Nom as ?nom\n    X as ?num\n  to:\n    <export://b.csv> as CSV\n");
+        assert_eq!(at(&src, DiagnosticCode::EXPORT_UNBOUND_COLUMN), vec!["X as ?num"]);
+    }
+
+    #[test]
+    fn modifiers_with_named_query_s023() {
+        let src = named("  map:\n    N as ?num\n      order asc\n", "    <export://b.csv> as CSV\n");
+        assert_eq!(at(&src, DiagnosticCode::EXPORT_MODIFIER_ON_NAMED), vec!["N as ?num"]);
+        let src = named("  map:\n    N as ?num\n    limit 3\n", "    <export://b.csv> as CSV\n");
+        let got = at(&src, DiagnosticCode::EXPORT_MODIFIER_ON_NAMED);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].starts_with("map:"), "{got:?}");
+    }
+
+    #[test]
+    fn header_line_for_format_s024() {
+        let src = named("", "    <export://b.csv> as CSV\n    sheet \"S\"\n");
+        assert_eq!(at(&src, DiagnosticCode::EXPORT_HEADER_LINE), vec!["sheet \"S\""]);
+        let src = named("", "    <export://b.xlsx> as XLSX\n    for each \"$[*]\"\n");
+        assert_eq!(at(&src, DiagnosticCode::EXPORT_HEADER_LINE), vec!["for each \"$[*]\""]);
+    }
+
+    #[test]
+    fn header_row_and_inline_without_map_are_parse_errors() {
+        let src = named("", "    <export://b.xlsx> as XLSX\n    header row 2\n");
+        assert!(parse_ontology(&src).ontology.is_none());
+        let src = format!("{QUERY}\nexport\n  from:\n    ?e a Etudiant\n  to:\n    <export://b.csv> as CSV\n");
+        assert!(parse_ontology(&src).ontology.is_none());
+    }
+
+    #[test]
+    fn bad_target_s025() {
+        for target in ["package://b.csv", "export://../b.csv", "export:///etc/b.csv", "export://a/../../b.csv", "export://"] {
+            let src = named("", &format!("    <{target}> as CSV\n"));
+            assert_eq!(at(&src, DiagnosticCode::EXPORT_BAD_TARGET), vec![format!("<{target}>")], "{target}");
+        }
+    }
+
+    #[test]
+    fn duplicate_target_s026() {
+        let two = |a: &str, b: &str| format!("{}\nexport\n  from query bulletin\n  to:\n{b}", named("", a));
+        let src = two("    <export://b.csv> as CSV\n", "    <export://b.csv> as CSV\n");
+        assert_eq!(at(&src, DiagnosticCode::EXPORT_DUPLICATE_TARGET).len(), 1);
+        let src = two("    <export://b.xlsx> as XLSX\n    sheet \"A\"\n", "    <export://b.xlsx> as XLSX\n    sheet \"A\"\n");
+        assert_eq!(at(&src, DiagnosticCode::EXPORT_DUPLICATE_TARGET), vec!["<export://b.xlsx>"]);
+        // distinct sheets of one workbook are fine
+        let src = two("    <export://b.xlsx> as XLSX\n    sheet \"A\"\n", "    <export://b.xlsx> as XLSX\n    sheet \"B\"\n");
+        assert!(at(&src, DiagnosticCode::EXPORT_DUPLICATE_TARGET).is_empty());
+    }
+
+    #[test]
+    fn json_path_not_writable_s027() {
+        let src = named(
+            "  map:\n    \"$.a.b\" as ?num\n    \"$..x\" as ?nom\n    nom as ?nom\n",
+            "    <export://b.json> as JSONPath\n    for each \"$.a[0]\"\n",
+        );
+        assert_eq!(
+            at(&src, DiagnosticCode::EXPORT_PATH_NOT_WRITABLE),
+            vec!["\"$..x\" as ?nom", "nom as ?nom", "for each \"$.a[0]\""]
+        );
+    }
+
+    #[test]
+    fn extension_mismatch_s028_is_a_warning() {
+        let src = named("", "    <export://b.csv> as XLSX\n");
+        let d: Vec<_> = diags(&src).into_iter().filter(|d| d.code == DiagnosticCode::EXPORT_EXTENSION_MISMATCH).collect();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].severity, dolfin_diagnostic::Severity::Warning);
+        assert_eq!(at(&src, DiagnosticCode::EXPORT_EXTENSION_MISMATCH), vec!["<export://b.csv>"]);
+    }
+
+    #[test]
+    fn writable_paths() {
+        assert!(rowl::mapping::writable_json_path("$.a", false));
+        assert!(rowl::mapping::writable_json_path("$.a.b_c", false));
+        assert!(!rowl::mapping::writable_json_path("$", false));
+        assert!(!rowl::mapping::writable_json_path("$.a[*]", false));
+        assert!(!rowl::mapping::writable_json_path("$.1a", false));
+        assert!(rowl::mapping::writable_json_path("$[*]", true));
+        assert!(rowl::mapping::writable_json_path("$.a.b[*]", true));
+        assert!(!rowl::mapping::writable_json_path("$.a[*].b[*]", true));
+        assert!(!rowl::mapping::writable_json_path("$.a", true));
     }
 }

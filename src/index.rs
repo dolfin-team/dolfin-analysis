@@ -67,6 +67,9 @@ struct FileSymbols {
     symbols: HashMap<String, Symbol>,
     /// `unitdef` declarations; project-wide, see [`SymbolIndex::units`].
     units: Vec<UnitDef>,
+    /// The file's queries by name, for what an `export` reads
+    /// ([`SymbolIndex::query_def`]).
+    queries: HashMap<String, Arc<QueryDef>>,
     /// The file's prefixes, concepts and properties: what
     /// [`SymbolIndex::type_index`] needs (shared, so cloning the index is cheap).
     schema: Option<Arc<OntologyFile>>,
@@ -102,7 +105,10 @@ impl FileSymbols {
                 Declaration::Concept(c) => fs.insert_concept(c, path),
                 Declaration::Property(p) => fs.insert_property(p, path),
                 Declaration::Rule(r) => fs.insert_rule(r, path),
-                Declaration::Query(q) => fs.insert_query(q, path),
+                Declaration::Query(q) => {
+                    fs.insert_query(q, path);
+                    fs.queries.insert(q.name.clone(), Arc::new(q.clone()));
+                }
                 Declaration::Fact(f) => fs.insert_fact(f, path),
                 // Unit declarations feed a separate project-wide unit registry
                 // (see `crate::units`), not the concept/property symbol map.
@@ -118,6 +124,7 @@ impl FileSymbols {
                 // references, not declarations: they are resolved by
                 // `resolve::resolve_mapping` and checked by
                 // `validate::validate_mappings`.
+                Declaration::Export(_) => {}
                 Declaration::Mapping(_) => {}
             }
         }
@@ -443,6 +450,18 @@ impl SymbolIndex {
             None => self.by_file.values().map(|fs| fs.comments.leading_comments(&span)).find(|c| !c.is_empty()),
         }
         .unwrap_or(&[])
+    }
+
+    /// The query a [`SymbolKind::Query`] symbol names (also under its
+    /// `<stem>.` name).
+    pub fn query_def(&self, sym: &Symbol) -> Option<&QueryDef> {
+        let name = sym.name.rsplit('.').next()?;
+        self.by_file.get(sym.file.as_deref()?)?.queries.get(name).map(|q| &**q)
+    }
+
+    /// Every query across all indexed files.
+    pub fn query_defs(&self) -> impl Iterator<Item = &QueryDef> {
+        self.by_file.values().flat_map(|fs| fs.queries.values().map(|q| &**q))
     }
 
     /// Every `unitdef` declaration across all indexed files.

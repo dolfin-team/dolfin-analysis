@@ -112,6 +112,15 @@ fn collect_file(file: &OntologyFile, target: Target) -> Vec<Span> {
             // mapping-local (spec §4) and a name-keyed workspace search would
             // cross-link two mappings that happen to bind the same `?id`. See
             // [`mapping_var_references`] for their own, mapping-scoped, lookup.
+            // `from query X` names a query; an inline `from:` is a query body.
+            Declaration::Export(e) => match &e.source {
+                rowl::ast::ExportSource::Named(q) => {
+                    if target.matches(q, Role::Other) {
+                        out.extend(q.span);
+                    }
+                }
+                rowl::ast::ExportSource::Inline { clauses, .. } => collect_query_clauses(clauses, target, &mut out),
+            },
             Declaration::Mapping(m) => collect_mapping(m, target, &mut out),
         }
     }

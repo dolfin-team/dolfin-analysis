@@ -87,6 +87,7 @@ pub fn resolve_file(file: &OntologyFile, index: &SymbolIndex) -> ResolvedFile {
             // fact's (spec benefit #2). Property names are checked by
             // `validate::validate_mappings`, mirroring facts, which resolve
             // types here and properties there.
+            Declaration::Export(_) => {}
             Declaration::Mapping(m) => resolve_mapping(m, &cx, &mut result),
         }
     }
