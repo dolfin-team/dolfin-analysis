@@ -387,7 +387,7 @@ fn validate_facts(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
         // §8 — forward/unknown fact references (`:name` with no qualifier)
         // and unknown property names (S004).
         let ctx = format!("fact `{}`", f.id);
-        check_fact_assertions(&f.assertions, f, &fact_ids, index, &ctx, diags);
+        check_fact_assertions(&f.assertions, f, &fact_ids, index, file, &ctx, diags);
     }
 }
 
@@ -442,20 +442,21 @@ fn check_fact_assertions(
     fact: &rowl::ast::FactDef,
     known_ids: &HashSet<&str>,
     index: &SymbolIndex,
+    file: &OntologyFile,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
     for assertion in assertions {
         match assertion {
             FactAssertion::Property { property, values, .. } => {
-                check_property_qname(property, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
                 for v in values {
-                    check_fact_value_ref(v, fact, known_ids, index, ctx, diags);
+                    check_fact_value_ref(v, fact, known_ids, index, file, ctx, diags);
                 }
             }
             FactAssertion::Inverse { property, value, .. } => {
-                check_property_qname(property, index, ctx, diags);
-                check_fact_value_ref(value, fact, known_ids, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
+                check_fact_value_ref(value, fact, known_ids, index, file, ctx, diags);
             }
             FactAssertion::TypeHint { .. } => {}
         }
@@ -467,6 +468,7 @@ fn check_fact_value_ref(
     fact: &rowl::ast::FactDef,
     known_ids: &HashSet<&str>,
     index: &SymbolIndex,
+    file: &OntologyFile,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -494,7 +496,7 @@ fn check_fact_value_ref(
             );
         }
         FactValue::Block { assertions, .. } => {
-            check_fact_assertions(assertions, fact, known_ids, index, ctx, diags);
+            check_fact_assertions(assertions, fact, known_ids, index, file, ctx, diags);
         }
         // A bare name is a fact, an enum member or a concept, from any file of
         // the package. ponytail: qualified names (`a.b.x`) are not checked yet.
@@ -578,7 +580,7 @@ fn validate_mappings(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<D
                 }
             }
 
-            check_mapping_assertions(&template.assertions, &fact_ids, index, &ctx, diags);
+            check_mapping_assertions(&template.assertions, &fact_ids, index, file, &ctx, diags);
         }
     }
 }
@@ -743,6 +745,7 @@ fn check_mapping_assertions(
     assertions: &[rowl::ast::MappingAssertion],
     known_ids: &HashSet<&str>,
     index: &SymbolIndex,
+    file: &OntologyFile,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -750,14 +753,14 @@ fn check_mapping_assertions(
     for assertion in assertions {
         match assertion {
             MappingAssertion::Property { property, values, .. } => {
-                check_property_qname(property, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
                 for v in values {
-                    check_mapping_value(v, known_ids, index, ctx, diags);
+                    check_mapping_value(v, known_ids, index, file, ctx, diags);
                 }
             }
             MappingAssertion::Inverse { property, value, .. } => {
-                check_property_qname(property, index, ctx, diags);
-                check_mapping_value(value, known_ids, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
+                check_mapping_value(value, known_ids, index, file, ctx, diags);
             }
             MappingAssertion::TypeHint { .. } => {}
         }
@@ -768,6 +771,7 @@ fn check_mapping_value(
     value: &rowl::ast::MappingValue,
     known_ids: &HashSet<&str>,
     index: &SymbolIndex,
+    file: &OntologyFile,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -791,7 +795,7 @@ fn check_mapping_value(
             }
         }
         MappingValue::Block { assertions, .. } => {
-            check_mapping_assertions(assertions, known_ids, index, ctx, diags)
+            check_mapping_assertions(assertions, known_ids, index, file, ctx, diags)
         }
         // A `{?var}` hole is filled from the CSV at translation time; there is
         // no name here to resolve.
@@ -828,13 +832,14 @@ fn validate_queries(
     for decl in &file.declarations {
         let Declaration::Query(q) = decl else { continue };
         let ctx = format!("query `{}`", q.name);
-        check_query_clauses(&q.body.clauses, index, units, &ctx, diags);
+        check_query_clauses(&q.body.clauses, index, file, units, &ctx, diags);
     }
 }
 
 fn check_query_clauses(
     clauses: &[QueryClause],
     index: &SymbolIndex,
+    file: &OntologyFile,
     units: &UnitRegistry,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
@@ -842,16 +847,16 @@ fn check_query_clauses(
     for clause in clauses {
         match clause {
             QueryClause::SubjectPattern(sp) => {
-                check_property_patterns(&sp.properties, index, units, ctx, diags);
+                check_property_patterns(&sp.properties, index, file, units, ctx, diags);
             }
             QueryClause::InverseTriple(it) => {
-                check_property_qname(&it.property, index, ctx, diags);
+                check_property_qname(&it.property, index, file, ctx, diags);
             }
             QueryClause::ExistenceBlock(eb) => {
-                check_query_clauses(&eb.clauses, index, units, ctx, diags);
+                check_query_clauses(&eb.clauses, index, file, units, ctx, diags);
             }
             QueryClause::AggregationQuery(aq) => {
-                check_query_clauses(&aq.sub_clauses, index, units, ctx, diags);
+                check_query_clauses(&aq.sub_clauses, index, file, units, ctx, diags);
             }
             QueryClause::Composition(_) | QueryClause::BooleanFilter(_) => {}
         }
@@ -861,6 +866,7 @@ fn check_query_clauses(
 fn check_property_patterns(
     patterns: &[PropertyPattern],
     index: &SymbolIndex,
+    file: &OntologyFile,
     units: &UnitRegistry,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
@@ -870,23 +876,23 @@ fn check_property_patterns(
             PropertyPattern::Value { property, .. }
             | PropertyPattern::Optional { property, .. }
             | PropertyPattern::Inverse { property, .. } => {
-                check_property_qname(property, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
             }
             PropertyPattern::Constrained { property, block, .. } => {
-                check_property_qname(property, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
                 check_comparison_dimensions(Some(property), block, index, units, diags);
             }
             PropertyPattern::InverseNested { property, block, .. } => {
-                check_property_qname(property, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
                 check_comparison_dimensions(None, block, index, units, diags);
             }
             PropertyPattern::Nested { property, block, .. } => {
-                check_property_qname(property, index, ctx, diags);
-                check_property_patterns(&block.properties, index, units, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
+                check_property_patterns(&block.properties, index, file, units, ctx, diags);
             }
             PropertyPattern::Disjunction { either_branch, or_branches, .. } => {
                 for branch in std::iter::once(either_branch).chain(or_branches) {
-                    check_property_qname(&branch.property, index, ctx, diags);
+                    check_property_qname(&branch.property, index, file, ctx, diags);
                     check_comparison_dimensions(
                         Some(&branch.property),
                         &branch.block,
@@ -961,13 +967,14 @@ fn validate_rules(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
     for decl in &file.declarations {
         let Declaration::Rule(r) = decl else { continue };
         let ctx = format!("rule `{}`", r.name);
-        check_rule(r, index, &ctx, &HashSet::new(), diags);
+        check_rule(r, index, file, &ctx, &HashSet::new(), diags);
     }
 }
 
 fn check_rule(
     r: &rowl::ast::RuleDef,
     index: &SymbolIndex,
+    file: &OntologyFile,
     ctx: &str,
     outer_bound: &HashSet<String>,
     diags: &mut Vec<Diagnostic>,
@@ -984,13 +991,13 @@ fn check_rule(
     }
 
     for pattern in &r.match_block.patterns {
-        check_rule_pattern(pattern, index, ctx, diags);
+        check_rule_pattern(pattern, index, file, ctx, diags);
     }
     check_rule_aggregates(&r.match_block.patterns, outer_bound, ctx, diags);
     for item in &r.then_block.items {
         match item {
             ThenItem::AssertionTriple { assertion, .. } => {
-                check_property_qname(&assertion.property, index, ctx, diags);
+                check_property_qname(&assertion.property, index, file, ctx, diags);
                 check_then_subject(&assertion.subject, &bound, ctx, diags);
                 check_then_object(&assertion.object, &bound, ctx, diags);
             }
@@ -998,7 +1005,7 @@ fn check_rule(
                 check_then_subject(subject, &bound, ctx, diags);
             }
             ThenItem::NestedRule { rule } => {
-                check_rule(rule, index, ctx, &bound, diags);
+                check_rule(rule, index, file, ctx, &bound, diags);
             }
         }
     }
@@ -1265,38 +1272,39 @@ fn report_if_unbound(
 fn check_rule_pattern(
     pattern: &Pattern,
     index: &SymbolIndex,
+    file: &OntologyFile,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
     match pattern {
         Pattern::Triple { property, .. } => {
-            check_property_qname(property, index, ctx, diags);
+            check_property_qname(property, index, file, ctx, diags);
         }
         Pattern::Quantified { constraint, patterns, .. } => {
             if let Some(block) = constraint {
-                check_constraint_block(block, index, ctx, diags);
+                check_constraint_block(block, index, file, ctx, diags);
             }
             for p in patterns {
-                check_rule_pattern(p, index, ctx, diags);
+                check_rule_pattern(p, index, file, ctx, diags);
             }
         }
         Pattern::Inverse { property, object, .. } => {
-            check_property_qname(property, index, ctx, diags);
+            check_property_qname(property, index, file, ctx, diags);
             if let Object::Constraint { block } = object {
-                check_constraint_block(block, index, ctx, diags);
+                check_constraint_block(block, index, file, ctx, diags);
             }
         }
         Pattern::PathTriple { path, .. } => {
             for property in path.names() {
-                check_property_qname(property, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
             }
         }
         Pattern::Aggregate { patterns, .. } => {
             for p in patterns {
-                check_rule_pattern(p, index, ctx, diags);
+                check_rule_pattern(p, index, file, ctx, diags);
             }
         }
-        Pattern::Filter { block, .. } => check_constraint_block(block, index, ctx, diags),
+        Pattern::Filter { block, .. } => check_constraint_block(block, index, file, ctx, diags),
         Pattern::Type { .. } | Pattern::QueryCall { .. } => {}
     }
 }
@@ -1304,24 +1312,25 @@ fn check_rule_pattern(
 fn check_constraint_block(
     block: &ConstraintBlock,
     index: &SymbolIndex,
+    file: &OntologyFile,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
     for constraint in &block.constraints {
         match constraint {
             Constraint::PropertyValue { property, .. } => {
-                check_property_qname(property, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
             }
             Constraint::PropertyConstraint { property, block, .. } => {
-                check_property_qname(property, index, ctx, diags);
-                check_constraint_block(block, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
+                check_constraint_block(block, index, file, ctx, diags);
             }
             Constraint::Inverse { property, .. } => {
-                check_property_qname(property, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
             }
             Constraint::InverseNested { property, block, .. } => {
-                check_property_qname(property, index, ctx, diags);
-                check_constraint_block(block, index, ctx, diags);
+                check_property_qname(property, index, file, ctx, diags);
+                check_constraint_block(block, index, file, ctx, diags);
             }
             Constraint::TypeIs { .. } | Constraint::Comparison { .. } => {}
         }
@@ -1333,6 +1342,7 @@ fn check_constraint_block(
 pub(crate) fn check_property_qname(
     property: &QualifiedName,
     index: &SymbolIndex,
+    file: &OntologyFile,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -1343,10 +1353,32 @@ pub(crate) fn check_property_qname(
         return;
     }
     // Skip prefixed names (e.g. `rdfs:label`) — may reference external vocabularies.
-    if property.is_prefixed {
+    if property.is_prefixed || crate::resolve::names_imported_property(property, file, index) {
         return;
     }
     let name = property.last();
+    // A bare name defined by no project file may be a direct import's
+    // property: accepted when exactly one import defines it, never guessed.
+    if property.parts.len() == 1 && index.get(&name).is_none() {
+        match index.imported_property_candidates(&name)[..] {
+            [] => {}
+            [_] => return,
+            ref several => {
+                let mut from: Vec<String> = several.iter().map(|(imp, iri)| format!("`{iri}` ({})", imp.iri)).collect();
+                from.sort();
+                diags.push(
+                    DiagnosticBuilder::error(
+                        DiagnosticCode::UNKNOWN_PROPERTY,
+                        format!("ambiguous property `{name}` in {ctx}: defined by several imports"),
+                    )
+                    .help(format!("write it with the prefix of one import: {}", from.join(", ")))
+                    .span_opt(property.span.map(Into::into))
+                    .build(),
+                );
+                return;
+            }
+        }
+    }
     let mut builder = DiagnosticBuilder::error(
         DiagnosticCode::UNKNOWN_PROPERTY,
         format!("unknown property `{}` in {}", name, ctx),
@@ -2503,6 +2535,7 @@ mapping from <package://stops.xlsx> as {format}
                 "http://ex.org/hr#".to_string(),
             )],
             defined: ["http://ex.org/hr#Employee".to_string()].into(),
+            ..Default::default()
         }]);
         let resolved = make_resolved(&file, &index);
         validate(&file, &index, &resolved)
@@ -2519,6 +2552,46 @@ mapping from <package://stops.xlsx> as {format}
             assert_eq!(diags.len(), 1, "{src}: {diags:?}");
             assert_eq!(diags[0].code, DiagnosticCode::NOT_DEFINED_BY_IMPORT);
             assert!(diags[0].message.contains("`http://ex.org/hr`"), "{}", diags[0].message);
+        }
+    }
+
+    /// Diagnostics with FOAF imported (namespace `com.xmlns.foaf`) defining
+    /// only `Agent` and `name`.
+    fn with_foaf_import(src: &str) -> Vec<Diagnostic> {
+        let file = parse(src);
+        let mut index = make_index(&file);
+        index.set_imports(&[rowl::ImportedOntology {
+            iri: "http://xmlns.com/foaf/0.1/".to_string(),
+            version: None,
+            namespaces: vec![(
+                rowl::QualifiedName::new(vec!["com".into(), "xmlns".into(), "foaf".into()], None),
+                "http://xmlns.com/foaf/0.1/".to_string(),
+            )],
+            defined: ["http://xmlns.com/foaf/0.1/Agent", "http://xmlns.com/foaf/0.1/name"]
+                .map(String::from)
+                .into(),
+            ..Default::default()
+        }]);
+        let resolved = make_resolved(&file, &index);
+        validate(&file, &index, &resolved)
+    }
+
+    #[test]
+    fn standard_prefix_into_import_is_checked() {
+        for src in ["concept Gadget:\n  sub foaf:Agentx\n", "concept Gadget:\n  sub foaf.Agentx\n"] {
+            let diags = with_foaf_import(src);
+            assert_eq!(diags.len(), 1, "{src}: {diags:?}");
+            assert_eq!(diags[0].code, DiagnosticCode::NOT_DEFINED_BY_IMPORT);
+            assert!(diags[0].message.contains("is not defined by import `http://xmlns.com/foaf/0.1/`"), "{}", diags[0].message);
+        }
+        for src in [
+            "concept Gadget:\n  sub foaf:Agent\n",
+            "concept Gadget:\n  sub owl:Thing\n",
+            // The file's own `foaf` prefix wins: not FOAF, unchecked.
+            "prefix <http://ex.org/f#> as foaf\nconcept Gadget:\n  sub foaf:Agentx\n",
+        ] {
+            let diags = with_foaf_import(src);
+            assert!(diags.is_empty(), "{src}: {diags:?}");
         }
     }
 

@@ -279,6 +279,14 @@ pub(crate) fn decided_by_alias_or_import(
     expand_alias(written, file).is_some() || imported_iri(written, &Scope { index, file }).is_some()
 }
 
+/// Whether `written`, through a file alias or a direct import's namespace,
+/// names a property that import defines.
+pub(crate) fn names_imported_property(written: &QualifiedName, file: &OntologyFile, index: &SymbolIndex) -> bool {
+    let aliased = expand_alias(written, file);
+    let name = aliased.as_ref().unwrap_or(written);
+    imported_iri(name, &Scope { index, file }).is_some_and(|(_, iri)| index.is_imported_property(&iri))
+}
+
 /// The direct import whose namespace `name` points into, and the full IRI it
 /// names there (see [`rowl::package::imported_iri`]).
 fn imported_iri<'a>(name: &QualifiedName, cx: &Scope<'a>) -> Option<(&'a ImportedOntology, String)> {

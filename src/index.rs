@@ -407,7 +407,7 @@ impl SymbolIndex {
                 };
                 imp.defined.iter().map(move |iri| Symbol {
                     name: iri.clone(),
-                    kind: SymbolKind::Concept,
+                    kind: if imp.properties.contains(iri) { SymbolKind::Property } else { SymbolKind::Concept },
                     definition_span: None,
                     detail: format!("imported from {from}"),
                     file: None,
@@ -420,9 +420,36 @@ impl SymbolIndex {
         self.imported = imports.to_vec();
     }
 
+    /// Point imported symbols at their definition in the importee's source:
+    /// `(iri, file URI, span)`, from [`import_definitions`]. Call after
+    /// [`set_imports`](Self::set_imports), which drops them.
+    pub fn locate_imports(&mut self, locations: impl IntoIterator<Item = (String, String, Span)>) {
+        for (iri, file, span) in locations {
+            if let Some(sym) = self.imports.get_mut(&iri) {
+                sym.file = Some(file);
+                sym.definition_span = Some(span);
+            }
+        }
+    }
+
     /// Symbols defined by direct imports, keyed by full IRI.
     pub fn imports(&self) -> &HashMap<String, Symbol> {
         &self.imports
+    }
+
+    /// Whether `iri` is a property defined by a direct import.
+    pub fn is_imported_property(&self, iri: &str) -> bool {
+        self.imports.get(iri).is_some_and(|s| s.kind == SymbolKind::Property)
+    }
+
+    /// The direct imports defining a property whose local name (after the
+    /// last `#` or `/`) is `local`, with that property's IRI. Non-transitive.
+    pub fn imported_property_candidates(&self, local: &str) -> Vec<(&ImportedOntology, &str)> {
+        self.imported
+            .iter()
+            .flat_map(|imp| imp.properties.iter().map(move |iri| (imp, iri.as_str())))
+            .filter(|(_, iri)| iri_local_name(iri) == local)
+            .collect()
     }
 
     /// The direct imports set by [`set_imports`](Self::set_imports).
@@ -530,8 +557,16 @@ impl SymbolIndex {
             .values()
             .filter(|s| s.kind == SymbolKind::Property)
             .map(|s| s.name.as_str())
+            .chain(self.imported.iter().flat_map(|imp| imp.properties.iter().map(|i| iri_local_name(i))))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
+}
+
+/// The part of `iri` after its last `#` or `/`.
+fn iri_local_name(iri: &str) -> &str {
+    iri.rsplit(['#', '/']).next().unwrap_or(iri)
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -546,4 +581,77 @@ pub fn file_stem(path: &str) -> Option<String> {
         .file_stem()
         .and_then(|s| s.to_str())
         .map(|s| s.to_lowercase())
+}
+
+/// Where each IRI `imp` defines is declared in its `.dlf` `files` (`(path,
+/// source)`, e.g. a release's frozen sources): `(iri, path, span)`. A term is
+/// looked up by its local name, in the file whose path namespace
+/// (`hr/person.dlf` → `hr.person`) ends the namespace of the IRI's stem, else
+/// in any file. ponytail: an `@iri_name` term (local name ≠ Dolfin name) is not found.
+pub fn import_definitions(imp: &ImportedOntology, files: &[(String, String)]) -> Vec<(String, String, Span)> {
+    let mut index = SymbolIndex::default();
+    let mut paths = Vec::new();
+    for (path, source) in files.iter().filter(|(p, _)| p.ends_with(".dlf") && p != "package.dlf") {
+        if let Some(ast) = rowl::parser::parse_ontology(source).ontology {
+            index.add_file(path, &ast);
+            let ns: Vec<String> =
+                path.trim_end_matches(".dlf").split('/').map(str::to_lowercase).collect();
+            paths.push((path.as_str(), ns));
+        }
+    }
+    let mut out = Vec::new();
+    for iri in &imp.defined {
+        let Some(end) = iri.rfind('#').or_else(|| iri.rfind('/')) else { continue };
+        let (stem, local) = (&iri[..=end], &iri[end + 1..]);
+        let ns = imp.namespaces.iter().find(|(_, s)| s == stem).map(|(q, _)| &q.parts);
+        let in_ns = |(_, file_ns): &&(&str, Vec<String>)| ns.is_some_and(|parts| parts.ends_with(file_ns));
+        let found = paths
+            .iter()
+            .filter(in_ns)
+            .chain(paths.iter())
+            .find_map(|(path, _)| index.get_in_file(path, local).and_then(|s| s.definition_span).map(|sp| (path, sp)));
+        if let Some((path, span)) = found {
+            out.push((iri.clone(), path.to_string(), span));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod import_definition_tests {
+    use super::*;
+
+    #[test]
+    fn finds_each_term_in_the_file_of_its_namespace() {
+        let ns = |parts: &[&str], stem: &str| {
+            (QualifiedName::new(parts.iter().map(|p| p.to_string()).collect(), None), stem.to_string())
+        };
+        let imp = ImportedOntology {
+            iri: "http://acme.com/hr".into(),
+            version: Some("1.0".into()),
+            namespaces: vec![
+                ns(&["com", "acme", "hr", "person"], "http://acme.com/hr/person#"),
+                ns(&["com", "acme", "hr", "org"], "http://acme.com/hr/org#"),
+            ],
+            defined: ["http://acme.com/hr/person#Employee", "http://acme.com/hr/org#Employee", "http://acme.com/hr/org#Nope"]
+                .map(String::from)
+                .into(),
+            ..Default::default()
+        };
+        let files = [
+            ("package.dlf".to_string(), "package com.acme.hr\n".to_string()),
+            ("person.dlf".to_string(), "concept Employee\n".to_string()),
+            ("org.dlf".to_string(), "concept Team\n\nconcept Employee\n".to_string()),
+        ];
+        let mut got: Vec<_> =
+            import_definitions(&imp, &files).into_iter().map(|(iri, f, sp)| (iri, f, sp.start.line)).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("http://acme.com/hr/org#Employee".to_string(), "org.dlf".to_string(), 3),
+                ("http://acme.com/hr/person#Employee".to_string(), "person.dlf".to_string(), 1),
+            ]
+        );
+    }
 }

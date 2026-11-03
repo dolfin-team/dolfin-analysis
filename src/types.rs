@@ -129,7 +129,7 @@ fn check_is_concept_type_ref(
 /// Every `with p: …` in `t` must restrict a declared property: an unknown
 /// name gets the usual S004, a concept (or any non-property) a dedicated one.
 /// Prefixed names, aliases and names in a direct import's namespace are not
-/// checked (imports carry no symbol kinds).
+/// checked here (`check_property_qname` accepts imported properties).
 fn check_restrictions(t: &TypeRef, file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diagnostic>) {
     if let TypeRef::Restriction { property, .. } = t {
         match index.get(&property.last()).or_else(|| index.get(&property.full())) {
@@ -147,7 +147,7 @@ fn check_restrictions(t: &TypeRef, file: &OntologyFile, index: &SymbolIndex, dia
                 .build(),
             ),
             None if crate::resolve::decided_by_alias_or_import(property, file, index) => {}
-            None => crate::validate::check_property_qname(property, index, "`with` restriction", diags),
+            None => crate::validate::check_property_qname(property, index, file, "`with` restriction", diags),
         }
     }
     for m in t.operands() {
