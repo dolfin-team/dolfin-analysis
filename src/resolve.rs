@@ -178,11 +178,22 @@ fn resolve_type_ref(type_ref: &TypeRef, cx: &Scope, out: &mut ResolvedFile) {
             if let Some(class) = filler.class() {
                 resolve_type_ref(class, cx, out);
             }
+            // `= x`: a bare name is a fact (checked by `validate`); only a
+            // name into an import's namespace (or via an alias) resolves here.
+            if let Some(value) = filler.value_name() {
+                if decided_by_alias_or_import(value, cx.file, cx.index) {
+                    resolve_name(value, &value.span, cx, out);
+                }
+            }
             return;
         }
         // Primitives are always resolved.
         TypeRef::Primitive { .. } => return,
     };
+    resolve_name(written, span, cx, out);
+}
+
+fn resolve_name(written: &QualifiedName, span: &Option<Span>, cx: &Scope, out: &mut ResolvedFile) {
     let aliased = expand_alias(written, cx.file);
     let name = aliased.as_ref().unwrap_or(written);
 

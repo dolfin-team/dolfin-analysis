@@ -552,6 +552,11 @@ fn collect_type_ref(tr: &TypeRef, target: Target, out: &mut Vec<Span>) {
             if let Some(class) = filler.class() {
                 collect_type_ref(class, target, out);
             }
+            if let Some(value) = filler.value_name() {
+                if target.matches(value, Role::Other) {
+                    out.extend(value.span);
+                }
+            }
         }
         TypeRef::Primitive { .. } => {}
     }

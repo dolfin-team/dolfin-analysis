@@ -1553,6 +1553,14 @@ pub(crate) fn check_property_qname(
     if property.is_prefixed || crate::resolve::names_imported_property(property, file, index) {
         return;
     }
+    // `rdfs.seeAlso` with no `rdfs` prefix of the file: irukame renders the
+    // namespace `rdfs` as Turtle prefix `rdfs:`, which every output declares
+    // as the standard vocabulary — the same term as `rdfs:seeAlso`.
+    if let [ns, _] = property.parts.as_slice() {
+        if rowl::package::is_standard_prefix(ns) && !file.prefixes.iter().any(|p| &p.alias == ns) {
+            return;
+        }
+    }
     let name = property.last();
     // A bare name defined by no project file may be a direct import's
     // property: accepted when exactly one import defines it, never guessed.
@@ -1876,6 +1884,19 @@ fact rex a Animal
         assert_eq!(diags.len(), 1, "expected one S004, got: {:?}", diags);
         assert!(diags[0].message.contains("ghost_prop"));
         assert!(diags[0].message.contains("fact `rex`"));
+    }
+
+    #[test]
+    fn standard_vocabulary_dotted_property_in_fact_no_s004() {
+        // Compiles to `rdfs:seeAlso` (irukame), so not "unknown property".
+        let src = "concept Animal\nfact doc1 a Animal\nfact rex a Animal\n  rdfs.seeAlso doc1\n";
+        assert!(s004(src).is_empty(), "unexpected S004: {:?}", s004(src));
+    }
+
+    #[test]
+    fn unknown_dotted_property_in_fact_emits_s004() {
+        let src = "concept Animal\nfact rex a Animal\n  zoo.seeAlso 3\n";
+        assert_eq!(s004(src).len(), 1, "{:?}", s004(src));
     }
 
     #[test]
@@ -3026,6 +3047,22 @@ mapping from <package://stops.xlsx> as {format}
             "concept Boss:\n  sub org.hr.Employee\n",
         ] {
             assert!(with_hr_import(src).is_empty(), "{src}");
+        }
+    }
+
+    /// `with p: = hr:x` checks the value against the import like a type name;
+    /// a bare value is a local fact and stays clean.
+    #[test]
+    fn restriction_value_into_import_is_checked() {
+        let base = "prefix <http://ex.org/hr#> as hr\nconcept Person:\n  has knows: Person\nfact doc1 a Person\nconcept Boss:\n";
+        let diags = with_hr_import(&format!("{base}  sub Person with knows: = hr:Ghost\n"));
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, DiagnosticCode::NOT_DEFINED_BY_IMPORT);
+        assert!(diags[0].message.contains("`hr:Ghost` is not defined by import"), "{}", diags[0].message);
+        assert!(diags[0].span.is_some(), "{diags:?}");
+        for v in ["hr:Employee", "doc1"] {
+            let diags = with_hr_import(&format!("{base}  sub Person with knows: = {v}\n"));
+            assert!(diags.is_empty(), "{v}: {diags:?}");
         }
     }
 
