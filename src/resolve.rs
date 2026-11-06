@@ -4,10 +4,12 @@
 //! in the file and attempts to resolve it to a symbol in the index.
 //!
 //! The resulting `ResolvedFile` is consumed by [`crate::validate`] and
-//! [`crate::types`] to produce diagnostics.
+//! [`crate::types`] to produce diagnostics. A fact's assertions (property
+//! names and `a X` hints, at any depth) add only refs that resolve: they are
+//! go-to-definition and hover targets, never diagnostics.
 
 use rowl::{
-    Declaration, FactDef, HasDeclaration, ImportedOntology, OntologyFile, QualifiedName, TypeRef,
+    Declaration, FactAssertion, FactDef, FactValue, HasDeclaration, ImportedOntology, OntologyFile, QualifiedName, TypeRef,
     ast::{MappingAssertion, MappingDef, MappingValue},
     error::Span,
 };
@@ -111,6 +113,65 @@ fn resolve_fact(f: &FactDef, cx: &Scope, out: &mut ResolvedFile) {
         let type_ref = TypeRef::Named { name: type_qn.clone(), span: type_qn.span };
         resolve_type_ref(&type_ref, cx, out);
     }
+    resolve_fact_assertions(&f.assertions, cx, out);
+}
+
+/// Names in a fact's assertions, at any depth. Only names that resolve are
+/// kept: properties are checked by `validate::check_property_qname` and a
+/// block's `a X` by nothing, so this walk must add no diagnostic.
+fn resolve_fact_assertions(assertions: &[FactAssertion], cx: &Scope, out: &mut ResolvedFile) {
+    for assertion in assertions {
+        match assertion {
+            FactAssertion::Property { property, values, .. } => {
+                push_fact_property(property, cx, out);
+                for value in values {
+                    resolve_fact_value(value, cx, out);
+                }
+            }
+            FactAssertion::Inverse { property, value, .. } => {
+                push_fact_property(property, cx, out);
+                resolve_fact_value(value, cx, out);
+            }
+            FactAssertion::TypeHint { type_ref, .. } => resolve_fact_type(type_ref, cx, out),
+        }
+    }
+}
+
+fn resolve_fact_value(value: &FactValue, cx: &Scope, out: &mut ResolvedFile) {
+    match value {
+        FactValue::Block { type_hint, assertions, .. } => {
+            if let Some(hint) = type_hint {
+                resolve_fact_type(hint, cx, out);
+            }
+            resolve_fact_assertions(assertions, cx, out);
+        }
+        // Literals, `:x` references and named values name no type or property.
+        FactValue::Literal { .. } | FactValue::Reference { .. } | FactValue::Named { .. } => {}
+    }
+}
+
+fn push_fact_property(written: &QualifiedName, cx: &Scope, out: &mut ResolvedFile) {
+    if let Some(iri) = imported_property_iri(written, cx.file, cx.index) {
+        out.refs.push(ResolvedRef {
+            name: as_written(written),
+            source_span: written.span,
+            resolved: Some(iri),
+            not_in_import: None,
+        });
+    }
+}
+
+/// A block's `a X`: resolved like any type name, or, for a bare name, as the
+/// one direct import defining it. Kept only when resolved.
+fn resolve_fact_type(written: &QualifiedName, cx: &Scope, out: &mut ResolvedFile) {
+    let mut r = name_ref(written, &written.span, cx);
+    if r.resolved.is_none() {
+        r.resolved = bare_import_iri(written, cx.index, false);
+        r.not_in_import = None;
+    }
+    if r.resolved.is_some() {
+        out.refs.push(r);
+    }
 }
 
 /// Resolve every type name a mapping's `to:` templates instantiate — the types
@@ -194,19 +255,22 @@ fn resolve_type_ref(type_ref: &TypeRef, cx: &Scope, out: &mut ResolvedFile) {
 }
 
 fn resolve_name(written: &QualifiedName, span: &Option<Span>, cx: &Scope, out: &mut ResolvedFile) {
+    out.refs.push(name_ref(written, span, cx));
+}
+
+fn name_ref(written: &QualifiedName, span: &Option<Span>, cx: &Scope) -> ResolvedRef {
     let aliased = expand_alias(written, cx.file);
     let name = aliased.as_ref().unwrap_or(written);
 
     // A ref into a direct import's namespace must name an IRI it defines.
     if let Some((import, iri)) = imported_iri(name, cx) {
         let defined = cx.index.imports().contains_key(&iri);
-        out.refs.push(ResolvedRef {
+        return ResolvedRef {
             name: as_written(written),
             source_span: *span,
             resolved: defined.then_some(iri),
             not_in_import: (!defined).then(|| import.iri.clone()),
-        });
-        return;
+        };
     }
 
     // External URI-prefix reference (e.g. `ee:Truc` where `ee` maps to an IRI) —
@@ -215,13 +279,12 @@ fn resolve_name(written: &QualifiedName, span: &Option<Span>, cx: &Scope, out: &
     // vocabulary is loaded or fetched. See specs/csv-mapping-spec.md §5.1 and
     // CSV-Plan.md §4 C4 for the decision and when to revisit it.
     if name.is_prefixed {
-        out.refs.push(ResolvedRef {
+        return ResolvedRef {
             name: as_written(written),
             source_span: *span,
             resolved: Some(name.full()),
             not_in_import: None,
-        });
-        return;
+        };
     }
 
     let full = name.full();
@@ -243,12 +306,7 @@ fn resolve_name(written: &QualifiedName, span: &Option<Span>, cx: &Scope, out: &
         None
     };
 
-    out.refs.push(ResolvedRef {
-        name: as_written(written),
-        source_span: *span,
-        resolved,
-        not_in_import: None,
-    });
+    ResolvedRef { name: as_written(written), source_span: *span, resolved, not_in_import: None }
 }
 
 /// `name` as the user wrote it: `hr:Ghost` for a prefixed name, dotted otherwise.
@@ -290,12 +348,38 @@ pub(crate) fn decided_by_alias_or_import(
     expand_alias(written, file).is_some() || imported_iri(written, &Scope { index, file }).is_some()
 }
 
-/// Whether `written`, through a file alias or a direct import's namespace,
-/// names a property that import defines.
-pub(crate) fn names_imported_property(written: &QualifiedName, file: &OntologyFile, index: &SymbolIndex) -> bool {
+/// The IRI of the direct import's property `written` names: through a file
+/// alias or an import's namespace, or, for a bare name no project file
+/// defines, the one import defining it (never guessed among several).
+pub(crate) fn imported_property_iri(
+    written: &QualifiedName,
+    file: &OntologyFile,
+    index: &SymbolIndex,
+) -> Option<String> {
     let aliased = expand_alias(written, file);
     let name = aliased.as_ref().unwrap_or(written);
-    imported_iri(name, &Scope { index, file }).is_some_and(|(_, iri)| index.is_imported_property(&iri))
+    imported_iri(name, &Scope { index, file })
+        .map(|(_, iri)| iri)
+        .filter(|iri| index.is_imported_property(iri))
+        .or_else(|| bare_import_iri(written, index, true))
+}
+
+/// A bare name no project file defines, defined by exactly one direct import:
+/// that import's IRI for it. `property` picks properties or other terms.
+fn bare_import_iri(written: &QualifiedName, index: &SymbolIndex, property: bool) -> Option<String> {
+    let local = written.last();
+    if written.is_prefixed || written.parts.len() != 1 || index.get(&local).is_some() {
+        return None;
+    }
+    let candidates = if property {
+        index.imported_property_candidates(&local)
+    } else {
+        index.imported_type_candidates(&local)
+    };
+    match candidates[..] {
+        [(_, iri)] => Some(iri.to_owned()),
+        _ => None,
+    }
 }
 
 /// The direct import whose namespace `name` points into, and the full IRI it

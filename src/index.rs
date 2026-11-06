@@ -537,9 +537,27 @@ impl SymbolIndex {
     /// The direct imports defining a property whose local name (after the
     /// last `#` or `/`) is `local`, with that property's IRI. Non-transitive.
     pub fn imported_property_candidates(&self, local: &str) -> Vec<(&ImportedOntology, &str)> {
+        self.imported_matching(local, |imp| Box::new(imp.properties.iter()))
+    }
+
+    /// The direct imports defining a non-property term (concept, enum,
+    /// fact...) whose local name is `local`, with its IRI. Non-transitive.
+    pub fn imported_type_candidates(&self, local: &str) -> Vec<(&ImportedOntology, &str)> {
+        self.imported_matching(local, |imp| {
+            Box::new(imp.defined.iter().filter(|iri| !imp.properties.contains(*iri)))
+        })
+    }
+
+    /// Shared body of the `imported_*_candidates`: `pick` chooses which of an
+    /// import's IRIs are in play.
+    fn imported_matching<'a>(
+        &'a self,
+        local: &str,
+        pick: impl Fn(&'a ImportedOntology) -> Box<dyn Iterator<Item = &'a String> + 'a>,
+    ) -> Vec<(&'a ImportedOntology, &'a str)> {
         self.imported
             .iter()
-            .flat_map(|imp| imp.properties.iter().map(move |iri| (imp, iri.as_str())))
+            .flat_map(|imp| pick(imp).map(move |iri| (imp, iri.as_str())))
             .filter(|(_, iri)| iri_local_name(iri) == local)
             .collect()
     }

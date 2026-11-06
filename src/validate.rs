@@ -1549,8 +1549,13 @@ pub(crate) fn check_property_qname(
     if is_property(&property.last()) || is_property(&property.full()) {
         return;
     }
+    // A direct import's property: through its namespace, an alias, or a bare
+    // name exactly one import defines.
+    if crate::resolve::imported_property_iri(property, file, index).is_some() {
+        return;
+    }
     // Skip prefixed names (e.g. `rdfs:label`) — may reference external vocabularies.
-    if property.is_prefixed || crate::resolve::names_imported_property(property, file, index) {
+    if property.is_prefixed {
         return;
     }
     // `rdfs.seeAlso` with no `rdfs` prefix of the file: irukame renders the
@@ -1562,12 +1567,11 @@ pub(crate) fn check_property_qname(
         }
     }
     let name = property.last();
-    // A bare name defined by no project file may be a direct import's
-    // property: accepted when exactly one import defines it, never guessed.
+    // A bare name defined by no project file and by several imports: never
+    // guessed (exactly one is accepted above).
     if property.parts.len() == 1 && index.get(&name).is_none() {
         match index.imported_property_candidates(&name)[..] {
-            [] => {}
-            [_] => return,
+            [] | [_] => {}
             ref several => {
                 let mut from: Vec<String> = several.iter().map(|(imp, iri)| format!("`{iri}` ({})", imp.iri)).collect();
                 from.sort();
@@ -2969,8 +2973,20 @@ mapping from <package://stops.xlsx> as {format}
     /// Diagnostics with import `http://ex.org/hr` (namespace `org.hr`,
     /// stem `http://ex.org/hr#`) defining only `Employee`.
     fn with_hr_import(src: &str) -> Vec<Diagnostic> {
+        with_import(src, &["Employee"], &[]).0
+    }
+
+    /// Diagnostics and resolution with import `http://ex.org/hr` (namespace
+    /// `org.hr`, stem `http://ex.org/hr#`) defining `defined`, of which
+    /// `properties` are properties.
+    fn with_import(
+        src: &str,
+        defined: &[&str],
+        properties: &[&str],
+    ) -> (Vec<Diagnostic>, crate::resolve::ResolvedFile) {
         let file = parse(src);
         let mut index = make_index(&file);
+        let iris = |names: &[&str]| names.iter().map(|n| format!("http://ex.org/hr#{n}")).collect();
         index.set_imports(&[rowl::ImportedOntology {
             iri: "http://ex.org/hr".to_string(),
             version: None,
@@ -2978,11 +2994,33 @@ mapping from <package://stops.xlsx> as {format}
                 rowl::QualifiedName::new(vec!["org".into(), "hr".into()], None),
                 "http://ex.org/hr#".to_string(),
             )],
-            defined: ["http://ex.org/hr#Employee".to_string()].into(),
+            defined: iris(defined),
+            properties: iris(properties),
             ..Default::default()
         }]);
         let resolved = make_resolved(&file, &index);
-        validate(&file, &index, &resolved)
+        (validate(&file, &index, &resolved), resolved)
+    }
+
+    #[test]
+    fn fact_with_imported_properties_and_nested_hints_adds_no_diagnostic() {
+        let src = "prefix org.hr as hr\n\
+fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCreation [\n    a Creation\n    hr:aCreation [\n      a Nowhere\n      rdfs:label \"x\"\n    ]\n  ]\n";
+        let (diags, resolved) =
+            with_import(src, &["Employee", "Creation", "worksFor", "aCreation"], &["worksFor", "aCreation"]);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(resolved.unresolved().count(), 0);
+        let iris: Vec<_> = resolved.refs.iter().filter_map(|r| r.resolved.as_deref()).collect();
+        for iri in ["http://ex.org/hr#worksFor", "http://ex.org/hr#aCreation", "http://ex.org/hr#Creation"] {
+            assert!(iris.contains(&iri), "{iri} not in {iris:?}");
+        }
+    }
+
+    #[test]
+    fn fact_bare_property_defined_by_one_import_is_not_unknown() {
+        let src = "prefix org.hr as hr\nfact a1 a hr:Employee\n  worksFor a1\n";
+        let (diags, _) = with_import(src, &["Employee", "worksFor"], &["worksFor"]);
+        assert!(diags.iter().all(|d| d.code != DiagnosticCode::UNKNOWN_PROPERTY), "{diags:?}");
     }
 
     #[test]
