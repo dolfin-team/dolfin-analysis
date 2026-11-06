@@ -11,6 +11,9 @@
 //!   comparison (which can only match nothing)
 //! - **S009** Bare fact value that is not a fact, enum member or concept
 //! - **S010** Fact missing a required field (`one`, `some`, `exactly n`, `at least n`)
+//! - **S030** `symmetric` / `transitive` axiom while the `reasoning` line leaves OWL off
+//! - **S031** Rule that only restates a `symmetric` / `transitive` / `inverse of`
+//!   axiom (warning + delete fix; hint to enable OWL when OWL is off)
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +46,8 @@ pub fn validate(
     // Quantities resolve against every `unitdef` in the indexed package.
     let (units, _) = crate::units::build_registry_from_units(index.units());
     validate_facts(file, index, &mut diags);
+    check_owl_off(file, index, &mut diags);
+    check_rule_restates_axiom(file, index, &mut diags);
     validate_mappings(file, index, &mut diags);
     validate_exports(file, index, &mut diags);
     validate_queries(file, index, &units, &mut diags);
@@ -361,10 +366,11 @@ fn validate_facts(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
         })
         .collect();
     let types = index.type_index();
+    let entailed = Entailed::new(index);
 
     for decl in &file.declarations {
         let Declaration::Fact(f) = decl else { continue };
-        check_required_fields(f, file, &types, diags);
+        check_required_fields(f, file, &types, &entailed, diags);
 
         // §7.1 — each type name must resolve to a known concept.
         for type_qn in &f.types {
@@ -391,18 +397,64 @@ fn validate_facts(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
     }
 }
 
+/// What the package's other lines entail about facts, for S010: every
+/// fact-to-fact triple of the package, by subject and by object (property
+/// last segment), and the properties a rule asserts.
+struct Entailed<'a> {
+    /// Fact id → properties some line asserts with that fact as subject.
+    out: HashMap<&'a str, HashSet<&'a str>>,
+    /// Fact id → properties some line asserts with that fact as object.
+    into: HashMap<&'a str, HashSet<&'a str>>,
+    rule_heads: HashSet<&'a str>,
+    /// OWL rules run: an explicit `reasoning` line with `owl`, or no line.
+    /// Without a line, `effective_reasoning` turns OWL on as soon as a
+    /// property of the package is symmetric, so a symmetric `p` (from the
+    /// package-wide type index) always runs under OWL then.
+    owl: bool,
+}
+
+impl<'a> Entailed<'a> {
+    fn new(index: &'a SymbolIndex) -> Self {
+        let (mut out, mut into) = (HashMap::<_, HashSet<_>>::new(), HashMap::<_, HashSet<_>>::new());
+        for l in index.fact_links() {
+            out.entry(l.subject.as_str()).or_default().insert(l.property.as_str());
+            into.entry(l.object.as_str()).or_default().insert(l.property.as_str());
+        }
+        Entailed {
+            out,
+            into,
+            rule_heads: index.rule_head_props().collect(),
+            owl: index.reasoning().is_none_or(|r| r.owl),
+        }
+    }
+}
+
+/// Last name segment of a property, as S010 compares them.
+fn prop_last(types: &crate::infer::TypeIndex, p: crate::infer::PropId) -> &str {
+    types.prop_name(p).rsplit('.').next().unwrap_or_default()
+}
+
 /// **S010** — every field whose merged cardinality (own + inherited, see
-/// [`crate::infer::TypeIndex`]) has a minimum above zero must be set by one of
-/// the fact's own assertions. A type that does not resolve to exactly one
-/// concept is skipped (S001 reports unknown ones). `is p of x` sets the
-/// inverse property, not `p`, so it does not count.
+/// [`crate::infer::TypeIndex`]) has a minimum above zero must be set on the
+/// fact. A type that does not resolve to exactly one concept is skipped (S001
+/// reports unknown ones). A field `p` is set on fact `F` by:
+/// - `F`'s own `p value` line;
+/// - an `is p of F` line in another fact;
+/// - `q F` in any fact, or `is q of x` in `F`, where `q` is `inverse of` `p`
+///   (or `p` of `q`): inverses are always inferred;
+/// - `p F` in another fact when `p` is `symmetric` and OWL reasoning runs.
+///
+/// A field some rule asserts in its `then:` (itself or an inverse) is never
+/// reported: whether the rule fires is not known statically.
 fn check_required_fields(
     f: &rowl::ast::FactDef,
     file: &OntologyFile,
     types: &crate::infer::TypeIndex,
+    entailed: &Entailed,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let set: HashSet<String> = f
+    let mut set: HashSet<&str> = HashSet::new();
+    let own: Vec<String> = f
         .assertions
         .iter()
         .filter_map(|a| match a {
@@ -410,6 +462,11 @@ fn check_required_fields(
             _ => None,
         })
         .collect();
+    set.extend(own.iter().map(String::as_str));
+    // `is p of F` elsewhere: `F p x`.
+    set.extend(entailed.out.get(f.id.as_str()).into_iter().flatten().copied());
+    let into = entailed.into.get(f.id.as_str());
+    let points_at_f = |p: &str| into.is_some_and(|ps| ps.contains(p));
     // Field name → first fact type requiring it, sorted for stable output.
     let mut missing: std::collections::BTreeMap<String, String> = Default::default();
     let ns = QualifiedName::default();
@@ -419,8 +476,13 @@ fn check_required_fields(
             if types.constraint(class, p).is_none_or(|k| k.min == 0) {
                 continue;
             }
-            let name = types.prop_name(p).rsplit('.').next().unwrap_or_default();
-            if !set.contains(name) {
+            let name = prop_last(types, p);
+            let mut inverses = types.inverses(p).map(|q| prop_last(types, q));
+            let is_set = set.contains(name)
+                || entailed.rule_heads.contains(name)
+                || inverses.any(|q| points_at_f(q) || entailed.rule_heads.contains(q))
+                || (entailed.owl && types.is_symmetric(p) && points_at_f(name));
+            if !is_set {
                 missing.entry(name.to_owned()).or_insert_with(|| type_qn.full());
             }
         }
@@ -434,6 +496,141 @@ fn check_required_fields(
             .span_opt(f.id_span.or(f.span).map(Into::into))
             .build(),
         );
+    }
+}
+
+/// **S030** — a `symmetric` / `transitive` axiom while the package's
+/// `reasoning` line leaves `owl` off: its links are never inferred. An absent
+/// line is automatic (OWL turns on by itself), so it never warns.
+fn check_owl_off(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diagnostic>) {
+    if index.reasoning().is_none_or(|r| r.owl) {
+        return;
+    }
+    let mut axioms: Vec<(&str, &[rowl::PropertyAxiom])> = Vec::new();
+    for decl in &file.declarations {
+        match decl {
+            Declaration::Concept(c) => {
+                axioms.extend(c.has_declarations.iter().map(|h| (h.name.as_str(), &h.axioms[..])));
+            }
+            Declaration::Property(p) => axioms.push((p.name.get().as_str(), &p.axioms[..])),
+            _ => {}
+        }
+    }
+    for (name, axs) in axioms {
+        for a in axs {
+            let (kind, what) = match a {
+                rowl::PropertyAxiom::Symmetric { .. } => ("symmetric", "inverse links"),
+                rowl::PropertyAxiom::Transitive { .. } => ("transitive", "chained links"),
+                _ => continue,
+            };
+            diags.push(
+                DiagnosticBuilder::warning(
+                    DiagnosticCode::OWL_REASONING_OFF,
+                    format!("`{name}` is {kind} but OWL reasoning is off: {what} won't be inferred"),
+                )
+                .help("add `owl` to the `reasoning` line of package.dlf")
+                .span_opt(a.span().map(Into::into))
+                .build(),
+            );
+        }
+    }
+}
+
+/// **S031** — a rule whose whole body is one of
+/// - `?a p ?b` ⇒ `?b p ?a` with `p` symmetric,
+/// - `?a p ?b`, `?b p ?c` ⇒ `?a p ?c` with `p` transitive,
+/// - `?a p ?b` ⇒ `?b q ?a` with `q` `inverse of` `p` (either side),
+///
+/// variables renamed freely, nothing else in `match` or `then`. The reasoning
+/// already entails it: a warning with a fix deleting the rule. With OWL off
+/// (explicit `reasoning` line without `owl`) the first two are not entailed:
+/// a hint to enable OWL instead, no fix. Inverses are always inferred.
+fn check_rule_restates_axiom(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diagnostic>) {
+    let rules: Vec<_> = file
+        .declarations
+        .iter()
+        .filter_map(|d| if let Declaration::Rule(r) = d { Some(r) } else { None })
+        .collect();
+    if rules.is_empty() {
+        return;
+    }
+    let types = index.type_index();
+    let owl = index.reasoning().is_none_or(|r| r.owl);
+    let ns = QualifiedName::default();
+    // A variable-to-variable triple whose property resolves to one property.
+    let triple = |s, p, o| var_triple(&types, &ns, file, s, p, o);
+    for r in rules {
+        let [ThenItem::AssertionTriple { assertion: h, .. }] = &r.then_block.items[..] else { continue };
+        let Some((hs, hp, ho)) = triple(&h.subject, &h.property, &h.object) else { continue };
+        let body: Option<Vec<_>> = r
+            .match_block
+            .patterns
+            .iter()
+            .map(|p| match p {
+                Pattern::Triple { subject, property, object, .. } => triple(subject, property, object),
+                _ => None,
+            })
+            .collect();
+        let name = |p| prop_last(&types, p);
+        let found = match body.as_deref() {
+            Some(&[(a, p, b)]) if a != b && (hs, ho) == (b, a) => {
+                if hp == p && types.is_symmetric(p) {
+                    Some((format!("`{}` is declared symmetric", name(p)), false))
+                } else if types.inverses(p).any(|q| q == hp) {
+                    Some((format!("`{}` is declared inverse of `{}`", name(hp), name(p)), true))
+                } else {
+                    None
+                }
+            }
+            Some(&[m1, m2]) if m1.1 == hp && m2.1 == hp && types.is_transitive(hp) => {
+                let chain = |(a, _, b): (&str, _, &str), (b2, _, c): (&str, _, &str)| {
+                    b == b2 && a != b && b != c && a != c && (hs, ho) == (a, c)
+                };
+                (chain(m1, m2) || chain(m2, m1))
+                    .then(|| (format!("`{}` is declared transitive", name(hp)), false))
+            }
+            _ => None,
+        };
+        let Some((why, always)) = found else { continue };
+        // The rule span runs to the next declaration: its trailing newline
+        // and blank lines go with it.
+        let span = r.span.map(dolfin_diagnostic::Span::from);
+        if !always && !owl {
+            diags.push(
+                DiagnosticBuilder::hint(
+                    DiagnosticCode::RULE_RESTATES_AXIOM,
+                    format!("enable OWL reasoning instead of rule `{}`: {why}", r.name),
+                )
+                .help("add `owl` to the `reasoning` line of package.dlf")
+                .span_opt(span)
+                .build(),
+            );
+            continue;
+        }
+        let mut b = DiagnosticBuilder::warning(
+            DiagnosticCode::RULE_RESTATES_AXIOM,
+            format!("rule `{}` is redundant: {why}", r.name),
+        )
+        .span_opt(span);
+        if let Some(span) = span {
+            b = b.fix(FixSuggestion::single(format!("Delete rule `{}`", r.name), span, ""));
+        }
+        diags.push(b.build());
+    }
+}
+
+fn var_triple<'a>(
+    types: &crate::infer::TypeIndex,
+    ns: &QualifiedName,
+    file: &OntologyFile,
+    s: &'a Subject,
+    p: &QualifiedName,
+    o: &'a Object,
+) -> Option<(&'a str, crate::infer::PropId, &'a str)> {
+    let (Subject::Variable { name: s, .. }, Object::Variable { name: o, .. }) = (s, o) else { return None };
+    match types.props_for(ns, file, p)[..] {
+        [p] => Some((s.as_str(), p, o.as_str())),
+        _ => None,
     }
 }
 
@@ -2275,6 +2472,232 @@ fact b2 a Booking
         // Restrictions intersect down the hierarchy (clarification.md).
         let src = "concept Puppy:\n  sub Dog\n  has neutered: optional boolean\n\nfact p a Puppy\n  name \"P\"\n";
         assert_eq!(messages(&s010(src, CLINIC)).len(), 1);
+    }
+
+    // ── S010 entailment (UX-9) ───────────────────────────────────────────────
+
+    const TRUC: &str = "\
+concept Truc:
+  has link: one Truc
+    symmetric
+
+fact tete a Truc
+  link pied
+
+fact pied a Truc
+";
+
+    /// Every diagnostic of `src` under the manifest `reasoning` line given
+    /// (`None`: no line).
+    fn with_reasoning(src: &str, reasoning: Option<rowl::ReasoningSet>) -> Vec<Diagnostic> {
+        let file = parse(src);
+        let mut index = SymbolIndex::default();
+        index.add_file("a.dlf", &file);
+        index.set_reasoning(reasoning);
+        let resolved = make_resolved(&file, &index);
+        validate(&file, &index, &resolved)
+    }
+
+    fn codes(diags: &[Diagnostic], code: DiagnosticCode) -> Vec<&str> {
+        diags.iter().filter(|d| d.code == code).map(|d| d.message.as_str()).collect()
+    }
+
+    const RDFS: Option<rowl::ReasoningSet> = Some(rowl::ReasoningSet { rdfs: true, owl: false });
+
+    #[test]
+    fn symmetric_link_from_other_fact_satisfies_field() {
+        let d = with_reasoning(TRUC, None);
+        assert!(codes(&d, DiagnosticCode::MISSING_REQUIRED_VALUE).is_empty(), "{d:?}");
+        assert!(codes(&d, DiagnosticCode::OWL_REASONING_OFF).is_empty(), "{d:?}");
+        let owl = Some(rowl::ReasoningSet { rdfs: true, owl: true });
+        assert!(codes(&with_reasoning(TRUC, owl), DiagnosticCode::MISSING_REQUIRED_VALUE).is_empty());
+    }
+
+    #[test]
+    fn symmetric_link_with_owl_off_is_s010_and_s030() {
+        let d = with_reasoning(TRUC, RDFS);
+        assert_eq!(
+            codes(&d, DiagnosticCode::MISSING_REQUIRED_VALUE),
+            ["missing required field `link` in fact `pied` (type `Truc`)"]
+        );
+        assert_eq!(
+            codes(&d, DiagnosticCode::OWL_REASONING_OFF),
+            ["`link` is symmetric but OWL reasoning is off: inverse links won't be inferred"]
+        );
+        let w = d.iter().find(|d| d.code == DiagnosticCode::OWL_REASONING_OFF).unwrap();
+        let span = w.span.as_ref().expect("span");
+        assert_eq!(&TRUC[span.start.offset..span.end.offset], "symmetric");
+        // `reasoning none` counts as a line too.
+        let none = Some(rowl::ReasoningSet { rdfs: false, owl: false });
+        assert_eq!(codes(&with_reasoning(TRUC, none), DiagnosticCode::OWL_REASONING_OFF).len(), 1);
+    }
+
+    #[test]
+    fn transitive_with_owl_off_warns() {
+        let src = "concept P:\n  has ancestor: P\n    transitive\n";
+        assert_eq!(
+            codes(&with_reasoning(src, RDFS), DiagnosticCode::OWL_REASONING_OFF),
+            ["`ancestor` is transitive but OWL reasoning is off: chained links won't be inferred"]
+        );
+        assert!(codes(&with_reasoning(src, None), DiagnosticCode::OWL_REASONING_OFF).is_empty());
+    }
+
+    #[test]
+    fn rule_head_field_never_s010() {
+        let src = "\
+concept Clinic
+concept Booking:
+  has clinic: one Clinic
+rule assign:
+  match:
+    ?b a Booking
+    ?c a Clinic
+  then:
+    ?b clinic ?c
+fact c1 a Clinic
+fact b a Booking
+";
+        let d = with_reasoning(src, RDFS);
+        assert!(codes(&d, DiagnosticCode::MISSING_REQUIRED_VALUE).is_empty(), "{d:?}");
+    }
+
+    // ── S031 rule restating an axiom (UX-10) ─────────────────────────────────
+
+    const LINKSYM: &str = "rule linksym:\n  match:\n    ?a link ?b\n  then:\n    ?b link ?a\n";
+
+    fn s031(src: &str, reasoning: Option<rowl::ReasoningSet>) -> Vec<Diagnostic> {
+        with_reasoning(src, reasoning).into_iter().filter(|d| d.code == DiagnosticCode::RULE_RESTATES_AXIOM).collect()
+    }
+
+    /// `src` with the fix of `d` applied.
+    fn apply_fix(src: &str, d: &Diagnostic) -> String {
+        let fix = d.fix.as_ref().expect("fix");
+        let [e] = &fix.edits[..] else { panic!("one edit") };
+        format!("{}{}{}", &src[..e.span.start.offset], e.replacement, &src[e.span.end.offset..])
+    }
+
+    #[test]
+    fn symmetric_rule_is_redundant_and_fix_deletes_it() {
+        let src = format!("{TRUC}\n{LINKSYM}\nfact x a Truc\n  link tete\n");
+        let d = s031(&src, None);
+        let [w] = &d[..] else { panic!("{d:?}") };
+        assert_eq!(w.severity, dolfin_diagnostic::Severity::Warning);
+        assert_eq!(w.message, "rule `linksym` is redundant: `link` is declared symmetric");
+        assert_eq!(apply_fix(&src, w), format!("{TRUC}\nfact x a Truc\n  link tete\n"));
+        // Explicit `owl` too; renamed variables still match.
+        let owl = Some(rowl::ReasoningSet { rdfs: true, owl: true });
+        let renamed = format!("{TRUC}rule r:\n  match:\n    ?x link ?y\n  then:\n    ?y link ?x\n");
+        assert_eq!(s031(&renamed, owl).len(), 1);
+        // At end of file without a trailing newline, the fix stays in bounds.
+        let eof = format!("{TRUC}{}", LINKSYM.trim_end());
+        assert_eq!(apply_fix(&eof, &s031(&eof, None)[0]), TRUC);
+    }
+
+    #[test]
+    fn rule_with_extra_condition_or_head_is_not_redundant() {
+        let extra_match = format!("{TRUC}rule r:\n  match:\n    ?a link ?b\n    ?b a Truc\n  then:\n    ?b link ?a\n");
+        assert!(s031(&extra_match, None).is_empty());
+        let extra_head = format!("{TRUC}rule r:\n  match:\n    ?a link ?b\n  then:\n    ?b link ?a\n    ?a link ?a\n");
+        assert!(s031(&extra_head, None).is_empty());
+        let same_dir = format!("{TRUC}rule r:\n  match:\n    ?a link ?b\n  then:\n    ?a link ?b\n");
+        assert!(s031(&same_dir, None).is_empty());
+        let constant = format!("{TRUC}rule r:\n  match:\n    ?a link tete\n  then:\n    tete link ?a\n");
+        assert!(s031(&constant, None).is_empty());
+        // Not symmetric: nothing to restate.
+        let plain = "concept T:\n  has link: T\nrule r:\n  match:\n    ?a link ?b\n  then:\n    ?b link ?a\n";
+        assert!(s031(plain, None).is_empty());
+    }
+
+    #[test]
+    fn transitive_rule_is_redundant_in_either_order() {
+        let decl = "concept P:\n  has ancestor: P\n    transitive\n";
+        for body in ["?a ancestor ?b\n    ?b ancestor ?c", "?y ancestor ?z\n    ?x ancestor ?y"] {
+            let head = if body.starts_with("?a") { "?a ancestor ?c" } else { "?x ancestor ?z" };
+            let src = format!("{decl}rule anc:\n  match:\n    {body}\n  then:\n    {head}\n");
+            assert_eq!(
+                s031(&src, None).iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+                ["rule `anc` is redundant: `ancestor` is declared transitive"],
+                "{src}"
+            );
+        }
+        // Head vars not lined up, or a degenerate chain.
+        for (body, head) in [("?a ancestor ?b\n    ?b ancestor ?c", "?c ancestor ?a"), ("?a ancestor ?a\n    ?a ancestor ?c", "?a ancestor ?c")] {
+            let src = format!("{decl}rule anc:\n  match:\n    {body}\n  then:\n    {head}\n");
+            assert!(s031(&src, None).is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn inverse_rule_is_redundant_either_side() {
+        for (m, h) in [("parent", "child"), ("child", "parent")] {
+            let src = format!("{PARENTS}rule inv:\n  match:\n    ?a {m} ?b\n  then:\n    ?b {h} ?a\n");
+            let d = s031(&src, RDFS);
+            assert_eq!(
+                d.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+                [format!("rule `inv` is redundant: `{h}` is declared inverse of `{m}`")],
+            );
+            assert_eq!(d[0].severity, dolfin_diagnostic::Severity::Warning);
+            assert!(d[0].fix.is_some());
+        }
+    }
+
+    #[test]
+    fn owl_off_symmetric_rule_is_a_hint_without_fix() {
+        let src = format!("{TRUC}{LINKSYM}");
+        let d = s031(&src, RDFS);
+        let [h] = &d[..] else { panic!("{d:?}") };
+        assert_eq!(h.severity, dolfin_diagnostic::Severity::Hint);
+        assert_eq!(h.message, "enable OWL reasoning instead of rule `linksym`: `link` is declared symmetric");
+        assert!(h.fix.is_none());
+        let none = Some(rowl::ReasoningSet { rdfs: false, owl: false });
+        assert_eq!(s031(&src, none)[0].severity, dolfin_diagnostic::Severity::Hint);
+    }
+
+    const PARENTS: &str = "\
+concept Human:
+  has parent: one Human
+  has child: any Human
+    inverse of parent
+";
+
+    #[test]
+    fn inverse_line_from_other_fact_satisfies_field() {
+        // `is parent of kid` in `mum`: `kid parent mum`.
+        let src = format!("{PARENTS}fact kid a Human\nfact mum a Human\n  parent mum\n  is parent of kid\n");
+        let d = with_reasoning(&src, RDFS);
+        assert!(codes(&d, DiagnosticCode::MISSING_REQUIRED_VALUE).is_empty(), "{d:?}");
+    }
+
+    #[test]
+    fn declared_inverse_satisfies_field_both_ways() {
+        // `child kid` in `mum` entails `kid parent mum`, owl off or not.
+        let src = format!("{PARENTS}fact kid a Human\nfact mum a Human\n  parent mum\n  child kid\n");
+        assert!(codes(&with_reasoning(&src, RDFS), DiagnosticCode::MISSING_REQUIRED_VALUE).is_empty());
+        // `is child of mum` in `kid`: `mum child kid`, so `kid parent mum`.
+        let src = format!("{PARENTS}fact mum a Human\n  parent mum\nfact kid a Human\n  is child of mum\n");
+        let none = Some(rowl::ReasoningSet { rdfs: false, owl: false });
+        assert!(codes(&with_reasoning(&src, none), DiagnosticCode::MISSING_REQUIRED_VALUE).is_empty());
+        // Declared on the other side (`parent` names `child`) works the same.
+        let flipped = "concept Human:\n  has child: any Human\n  has parent: one Human\n    inverse of child\n";
+        let src = format!("{flipped}fact kid a Human\nfact mum a Human\n  parent mum\n  child kid\n");
+        assert!(codes(&with_reasoning(&src, RDFS), DiagnosticCode::MISSING_REQUIRED_VALUE).is_empty());
+    }
+
+    #[test]
+    fn inverse_from_other_file_satisfies_field() {
+        let src = "fact kid a Human\n";
+        let other = format!("{PARENTS}fact mum a Human\n  parent mum\n  child kid\n");
+        assert!(s010(src, &other).is_empty(), "{:?}", s010(src, &other));
+    }
+
+    #[test]
+    fn symmetric_link_on_another_fact_does_not_count() {
+        // `tete link pied` only gives `pied link tete`, nothing on `x`.
+        let src = format!("{TRUC}\nfact x a Truc\n");
+        assert_eq!(
+            codes(&with_reasoning(&src, None), DiagnosticCode::MISSING_REQUIRED_VALUE),
+            ["missing required field `link` in fact `x` (type `Truc`)"]
+        );
     }
 
     // ── Mapping `to:` templates (spec §5, benefit #2) ────────────────────────

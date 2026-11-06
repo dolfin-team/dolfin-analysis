@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dolfin_units::Dimensions;
-use rowl::{AliasDecl, ConceptDef, Declaration, FactDef, ImportedOntology, OntologyFile, PrefixDecl, PrimitiveKind, PropertyDef, QualifiedName, QueryDef, RuleDef, TypeRef, UnitDef, error::Span};
+use rowl::{AliasDecl, ConceptDef, Constraint, ConstraintBlock, Declaration, FactAssertion, FactDef, FactValue, ImportedOntology, Object, OntologyFile, PrefixDecl, PrimitiveKind, PropertyDef, QualifiedName, QueryDef, ReasoningSet, RuleDef, Subject, ThenBlock, ThenItem, TypeRef, UnitDef, error::Span};
 use rowl::comment::{Comment, CommentMap};
 
 use crate::infer::TypeIndex;
@@ -59,6 +59,85 @@ pub struct Symbol {
     pub alias_of: Option<String>,
 }
 
+// ── Fact links ───────────────────────────────────────────────────────────────
+
+/// A triple between two facts, `subject property object`, asserted by a
+/// top-level fact line: `p x` in fact `s` gives `s p x`, `is p of x` in fact
+/// `s` gives `x p s`. Names are last segments (`a.b` → `b`), as S010 compares
+/// them. Values that are not names (literals, `[ … ]` blocks) give no link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactLink {
+    pub subject: String,
+    pub property: String,
+    pub object: String,
+}
+
+fn fact_value_id(v: &FactValue) -> Option<String> {
+    match v {
+        FactValue::Named { name, .. } => Some(name.last()),
+        FactValue::Reference { name, .. } => Some(name.clone()),
+        FactValue::Literal { .. } | FactValue::Block { .. } => None,
+    }
+}
+
+fn fact_links(f: &FactDef, out: &mut Vec<FactLink>) {
+    for a in &f.assertions {
+        match a {
+            FactAssertion::Property { property, values, .. } => {
+                for o in values.iter().filter_map(fact_value_id) {
+                    out.push(FactLink { subject: f.id.clone(), property: property.last(), object: o });
+                }
+            }
+            FactAssertion::Inverse { property, value, .. } => {
+                if let Some(s) = fact_value_id(value) {
+                    out.push(FactLink { subject: s, property: property.last(), object: f.id.clone() });
+                }
+            }
+            FactAssertion::TypeHint { .. } => {}
+        }
+    }
+}
+
+/// Last segment of every property a rule's `then:` can assert: triple heads,
+/// the properties of `[ … ]` blocks in them, and nested rules' heads.
+fn rule_head_props(then: &ThenBlock, out: &mut Vec<String>) {
+    fn block(b: &ConstraintBlock, out: &mut Vec<String>) {
+        for c in &b.constraints {
+            match c {
+                Constraint::PropertyValue { property, value, .. } | Constraint::Inverse { property, value, .. } => {
+                    out.push(property.last());
+                    object(value, out);
+                }
+                Constraint::PropertyConstraint { property, block: b, .. }
+                | Constraint::InverseNested { property, block: b, .. } => {
+                    out.push(property.last());
+                    block(b, out);
+                }
+                Constraint::TypeIs { .. } | Constraint::Comparison { .. } => {}
+            }
+        }
+    }
+    fn object(o: &Object, out: &mut Vec<String>) {
+        if let Object::Constraint { block: b } = o {
+            block(b, out);
+        }
+    }
+    for item in &then.items {
+        match item {
+            ThenItem::AssertionTriple { assertion, .. } => {
+                out.push(assertion.property.last());
+                if let Subject::Constraint { block: b, .. } = &assertion.subject {
+                    block(b, out);
+                }
+                object(&assertion.object, out);
+            }
+            ThenItem::AssertionTyping { subject: Subject::Constraint { block: b, .. }, .. } => block(b, out),
+            ThenItem::AssertionTyping { .. } => {}
+            ThenItem::NestedRule { rule } => rule_head_props(&rule.then_block, out),
+        }
+    }
+}
+
 // ── Per-file symbols ──────────────────────────────────────────────────────────
 
 /// All symbols declared in a single file.
@@ -76,6 +155,10 @@ struct FileSymbols {
     /// The file's comments, for descriptions shown outside it (hover on a
     /// reference in another file). Empty when indexed without comments.
     comments: Arc<CommentMap>,
+    /// Fact-to-fact triples of the file's facts, for S010.
+    links: Vec<FactLink>,
+    /// Properties the file's rules assert, for S010.
+    head_props: Vec<String>,
 }
 
 impl FileSymbols {
@@ -104,12 +187,18 @@ impl FileSymbols {
             match decl {
                 Declaration::Concept(c) => fs.insert_concept(c, path),
                 Declaration::Property(p) => fs.insert_property(p, path),
-                Declaration::Rule(r) => fs.insert_rule(r, path),
+                Declaration::Rule(r) => {
+                    fs.insert_rule(r, path);
+                    rule_head_props(&r.then_block, &mut fs.head_props);
+                }
                 Declaration::Query(q) => {
                     fs.insert_query(q, path);
                     fs.queries.insert(q.name.clone(), Arc::new(q.clone()));
                 }
-                Declaration::Fact(f) => fs.insert_fact(f, path),
+                Declaration::Fact(f) => {
+                    fs.insert_fact(f, path);
+                    fact_links(f, &mut fs.links);
+                }
                 // Unit declarations feed a separate project-wide unit registry
                 // (see `crate::units`), not the concept/property symbol map.
                 Declaration::Unit(u) => fs.units.push(u.clone()),
@@ -318,6 +407,9 @@ pub struct SymbolIndex {
     imports: HashMap<String, Symbol>,
     /// The direct imports themselves, for mapping refs to their namespaces.
     imported: Vec<ImportedOntology>,
+    /// The package manifest's `reasoning` line; `None` when absent or when
+    /// no manifest is known (single file, playground): automatic.
+    reasoning: Option<ReasoningSet>,
 }
 
 impl SymbolIndex {
@@ -489,6 +581,26 @@ impl SymbolIndex {
     /// Every query across all indexed files.
     pub fn query_defs(&self) -> impl Iterator<Item = &QueryDef> {
         self.by_file.values().flat_map(|fs| fs.queries.values().map(|q| &**q))
+    }
+
+    /// Set the package manifest's `reasoning` line (`PackageFile::reasoning`).
+    pub fn set_reasoning(&mut self, reasoning: Option<ReasoningSet>) {
+        self.reasoning = reasoning;
+    }
+
+    /// The package manifest's `reasoning` line, `None` when automatic.
+    pub fn reasoning(&self) -> Option<ReasoningSet> {
+        self.reasoning
+    }
+
+    /// Every fact-to-fact triple asserted across all indexed files.
+    pub fn fact_links(&self) -> impl Iterator<Item = &FactLink> {
+        self.by_file.values().flat_map(|fs| fs.links.iter())
+    }
+
+    /// Every property some rule of the indexed files asserts in its `then:`.
+    pub fn rule_head_props(&self) -> impl Iterator<Item = &str> {
+        self.by_file.values().flat_map(|fs| fs.head_props.iter().map(String::as_str))
     }
 
     /// Every `unitdef` declaration across all indexed files.

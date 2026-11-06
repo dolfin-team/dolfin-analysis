@@ -24,7 +24,7 @@ pub mod facts;
 pub mod suggest;
 pub mod rules;
 
-use rowl::{Cardinality, Declaration, OntologyFile, PrimitiveKind, QualifiedName, TypeRef};
+use rowl::{Cardinality, Declaration, OntologyFile, PrimitiveKind, PropertyAxiom, QualifiedName, TypeRef};
 
 pub type ClassId = u32;
 pub type PropId = u32;
@@ -96,6 +96,12 @@ pub struct TypeIndex {
     domain: Vec<Vec<ClassId>>,
     /// Union of every declared range. Indexed by `PropId`.
     range: Vec<Vec<ValueType>>,
+    /// `inverse of` pairs, recorded both ways.
+    inverses: HashMap<PropId, HashSet<PropId>>,
+    /// Properties with a `symmetric` axiom.
+    symmetric: HashSet<PropId>,
+    /// Properties with a `transitive` axiom.
+    transitive: HashSet<PropId>,
 }
 
 impl TypeIndex {
@@ -157,6 +163,44 @@ impl TypeIndex {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+
+        // Pass 3: `inverse of` / `symmetric` / `transitive`, once every property is interned
+        // (an `inverse of` may name a property declared later).
+        for (ns, file) in &files {
+            let scope = Scope::new(ns, file);
+            let mut axioms: Vec<(&str, &[PropertyAxiom])> = Vec::new();
+            for decl in &file.declarations {
+                match decl {
+                    Declaration::Concept(c) => {
+                        axioms.extend(c.has_declarations.iter().map(|h| (h.name.as_str(), &h.axioms[..])));
+                    }
+                    Declaration::Property(p) => axioms.push((p.name.get().as_str(), &p.axioms[..])),
+                    _ => {}
+                }
+            }
+            for (name, axs) in axioms {
+                let Some(pid) = idx.prop_id(&if ns.is_empty() { name.to_owned() } else { format!("{ns}.{name}") }) else {
+                    continue;
+                };
+                for a in axs {
+                    match a {
+                        PropertyAxiom::Symmetric { .. } => {
+                            idx.symmetric.insert(pid);
+                        }
+                        PropertyAxiom::Transitive { .. } => {
+                            idx.transitive.insert(pid);
+                        }
+                        PropertyAxiom::InverseOf { property, .. } => {
+                            for q in scope.resolve(&idx.props, property) {
+                                idx.inverses.entry(pid).or_default().insert(q);
+                                idx.inverses.entry(q).or_default().insert(pid);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -229,6 +273,22 @@ impl TypeIndex {
     /// Fully qualified name of a property.
     pub fn prop_name(&self, id: PropId) -> &str {
         &self.props.full[id as usize]
+    }
+
+    /// The properties declared `inverse of` `p`, or that `p` is declared
+    /// `inverse of`.
+    pub fn inverses(&self, p: PropId) -> impl Iterator<Item = PropId> + '_ {
+        self.inverses.get(&p).into_iter().flatten().copied()
+    }
+
+    /// True when `p` has a `symmetric` axiom.
+    pub fn is_symmetric(&self, p: PropId) -> bool {
+        self.symmetric.contains(&p)
+    }
+
+    /// True when `p` has a `transitive` axiom.
+    pub fn is_transitive(&self, p: PropId) -> bool {
+        self.transitive.contains(&p)
     }
 
     /// Strict, transitive ancestors.
