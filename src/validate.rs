@@ -86,7 +86,7 @@ fn check_dimension_assertions(
         match assertion {
             FactAssertion::Property { property, values, .. } => {
                 let expected = index.get(&property.last()).and_then(|s| s.dimension.as_ref());
-                for v in values {
+                for v in values.iter().flat_map(FactValue::members) {
                     if let Some(expected) = expected {
                         check_dimension_value(v, &property.last(), expected, units, diags);
                     }
@@ -229,7 +229,7 @@ fn check_temporals(file: &OntologyFile, units: &UnitRegistry, diags: &mut Vec<Di
 fn push_assertions<'a>(assertions: &'a [FactAssertion], stack: &mut Vec<&'a FactValue>) {
     for a in assertions {
         match a {
-            FactAssertion::Property { values, .. } => stack.extend(values.iter()),
+            FactAssertion::Property { values, .. } => stack.extend(values.iter().flat_map(FactValue::members)),
             FactAssertion::Inverse { value, .. } => stack.push(value),
             FactAssertion::TypeHint { .. } => {}
         }
@@ -393,7 +393,7 @@ fn validate_facts(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
         // §8 — forward/unknown fact references (`:name` with no qualifier)
         // and unknown property names (S004).
         let ctx = format!("fact `{}`", f.id);
-        check_fact_assertions(&f.assertions, f, &fact_ids, index, file, &ctx, diags);
+        check_fact_assertions(&f.assertions, f, &fact_ids, index, &types, file, &ctx, diags);
     }
 }
 
@@ -634,37 +634,46 @@ fn var_triple<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_fact_assertions(
     assertions: &[FactAssertion],
     fact: &rowl::ast::FactDef,
     known_ids: &HashSet<&str>,
     index: &SymbolIndex,
+    types: &crate::infer::TypeIndex,
     file: &OntologyFile,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
     for assertion in assertions {
         match assertion {
-            FactAssertion::Property { property, values, .. } => {
+            FactAssertion::Property { property, values, span } => {
                 check_property_qname(property, index, file, ctx, diags);
+                check_list_shape(property, values, *span, file, types, diags);
                 for v in values {
-                    check_fact_value_ref(v, fact, known_ids, index, file, ctx, diags);
+                    check_fact_value_ref(v, fact, known_ids, index, types, file, ctx, diags);
                 }
             }
             FactAssertion::Inverse { property, value, .. } => {
                 check_property_qname(property, index, file, ctx, diags);
-                check_fact_value_ref(value, fact, known_ids, index, file, ctx, diags);
+                if let FactValue::List { span, .. } = value {
+                    let p = property.last();
+                    diags.push(list_value_error(format!("`is {p} of` takes one fact, not a `list(...)`"), *span));
+                }
+                check_fact_value_ref(value, fact, known_ids, index, types, file, ctx, diags);
             }
             FactAssertion::TypeHint { .. } => {}
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_fact_value_ref(
     value: &FactValue,
     fact: &rowl::ast::FactDef,
     known_ids: &HashSet<&str>,
     index: &SymbolIndex,
+    types: &crate::infer::TypeIndex,
     file: &OntologyFile,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
@@ -693,7 +702,12 @@ fn check_fact_value_ref(
             );
         }
         FactValue::Block { assertions, .. } => {
-            check_fact_assertions(assertions, fact, known_ids, index, file, ctx, diags);
+            check_fact_assertions(assertions, fact, known_ids, index, types, file, ctx, diags);
+        }
+        FactValue::List { items, .. } => {
+            for i in items {
+                check_fact_value_ref(i, fact, known_ids, index, types, file, ctx, diags);
+            }
         }
         // A bare name is a fact, an enum member or a concept, from any file of
         // the package. ponytail: qualified names (`a.b.x`) are not checked yet.
@@ -721,6 +735,66 @@ fn check_fact_value_ref(
         }
         _ => {}
     }
+}
+
+/// S032: one assertion's values against its field's collection (spec:
+/// clarification.md, "Fact values for list of T fields"). Inspects only this
+/// assertion; `check_fact_value_ref` does the walk.
+fn check_list_shape(
+    property: &QualifiedName,
+    values: &[FactValue],
+    span: Option<rowl::error::Span>,
+    file: &OntologyFile,
+    types: &crate::infer::TypeIndex,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let props = types.props_for(&QualifiedName::default(), file, property);
+    // Unknown property: S004 reports it. Ambiguous collections: say nothing.
+    let Some(&first) = props.first() else { return };
+    let coll = types.collection(first);
+    if props.iter().any(|&p| types.collection(p) != coll) {
+        return;
+    }
+    let p = property.last();
+    let check_literal = |v: &FactValue, diags: &mut Vec<Diagnostic>| {
+        if let FactValue::Literal { value, span } = v {
+            if props.iter().any(|&q| !types.literal_fits(q, value)) {
+                diags.push(list_value_error(format!("a member of `{p}` does not fit its element type"), *span));
+            }
+        }
+    };
+    match coll {
+        Some(rowl::Collection::List) => match values {
+            [FactValue::List { items, .. }] => {
+                for i in items {
+                    if let FactValue::List { span, .. } = i {
+                        diags.push(list_value_error(format!("a member of `{p}` cannot be a `list(...)`"), *span));
+                    }
+                    check_literal(i, diags);
+                }
+            }
+            _ => diags.push(list_value_error(
+                format!("`{p}` is a `list of` field: it expects one `list(...)` value"),
+                span,
+            )),
+        },
+        _ => {
+            for v in values {
+                if let FactValue::List { span, .. } = v {
+                    diags.push(list_value_error(
+                        format!("`{p}` is not a `list of` field: write its values as `{p} a, b`"),
+                        *span,
+                    ));
+                } else if coll == Some(rowl::Collection::Set) {
+                    check_literal(v, diags);
+                }
+            }
+        }
+    }
+}
+
+fn list_value_error(msg: String, span: Option<rowl::error::Span>) -> Diagnostic {
+    DiagnosticBuilder::error(DiagnosticCode::LIST_VALUE, msg).span_opt(span.map(Into::into)).build()
 }
 
 // ── Mapping validation (spec §5) ──────────────────────────────────────────────
@@ -3299,5 +3373,117 @@ query bulletin:
         assert!(rowl::mapping::writable_json_path("$.a.b[*]", true));
         assert!(!rowl::mapping::writable_json_path("$.a[*].b[*]", true));
         assert!(!rowl::mapping::writable_json_path("$.a", true));
+    }
+
+    // ── S032: `list(...)` fact values ─────────────────────────────────────────
+
+    const LIST_ONTO: &str = "\
+concept Algo:
+  has steps: list of Step
+  has follower: Person
+  has tags: set of string
+  has path: list of int
+  has n: int
+
+concept Person:
+  has id: int
+
+concept Step:
+  has name: string
+
+";
+
+    fn list_diags(facts: &str) -> Vec<Diagnostic> {
+        diags(&format!("{LIST_ONTO}{facts}"))
+    }
+
+    fn list_at(facts: &str, code: DiagnosticCode) -> Vec<String> {
+        at(&format!("{LIST_ONTO}{facts}"), code)
+    }
+
+    const LIST_FACTS_OK: &str = "\
+fact a1 a Algo
+  steps list(step3, step4)
+  follower alice, bob
+  tags \"a\", \"b\"
+  path list(1, 2)
+
+fact a2 a Algo
+  steps list([
+    a Step
+    name \"step 1\"
+  ], [
+    a Step
+    name \"Step 2\"
+  ])
+
+fact a3 a Algo
+  steps list()
+
+fact step3 a Step
+  name \"Step 3\"
+
+fact step4 a Step
+  name \"Step 4\"
+
+fact alice a Person
+  id 0
+
+fact bob a Person
+  id 1
+";
+
+    #[test]
+    fn list_valid_example_has_no_diagnostics() {
+        // step3/step4 are forward references.
+        let d = list_diags(LIST_FACTS_OK);
+        assert!(d.is_empty(), "{d:?}");
+    }
+
+    #[test]
+    fn list_on_plain_or_set_field_is_error() {
+        assert_eq!(list_at("fact x a Algo\n  follower list(alice)\nfact alice a Person\n  id 0\n", DiagnosticCode::LIST_VALUE), ["list(alice)"]);
+        assert_eq!(list_at("fact x a Algo\n  tags list(\"a\")\n", DiagnosticCode::LIST_VALUE), ["list(\"a\")"]);
+    }
+
+    #[test]
+    fn several_or_bare_values_on_list_field_is_error() {
+        let tail = "fact step3 a Step\n  name \"s\"\nfact step4 a Step\n  name \"s\"\n";
+        assert_eq!(list_at(&format!("fact x a Algo\n  steps step3, step4\n{tail}"), DiagnosticCode::LIST_VALUE), ["steps step3, step4"]);
+        assert_eq!(list_at(&format!("fact x a Algo\n  steps step3\n{tail}"), DiagnosticCode::LIST_VALUE).len(), 1);
+    }
+
+    #[test]
+    fn unknown_reference_in_list_is_error() {
+        let d = list_diags("fact step3 a Step\n  name \"s\"\nfact x a Algo\n  steps list(step3, nope)\n");
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].code, DiagnosticCode::UNRESOLVED_REFERENCE);
+    }
+
+    #[test]
+    fn wrong_literal_in_list_is_error() {
+        assert_eq!(list_at("fact x a Algo\n  path list(1, \"x\")\n", DiagnosticCode::LIST_VALUE), ["\"x\""]);
+        // int widens to float, not float to int.
+        assert_eq!(list_at("fact x a Algo\n  path list(1, 2.0)\n", DiagnosticCode::LIST_VALUE), ["2.0"]);
+    }
+
+    #[test]
+    fn set_literals_checked_plain_not() {
+        assert_eq!(list_at("fact x a Algo\n  tags \"a\", 3\n", DiagnosticCode::LIST_VALUE), ["3"]);
+        // Known gap: plain fields get no literal check yet.
+        assert!(list_at("fact x a Algo\n  n \"x\"\n", DiagnosticCode::LIST_VALUE).is_empty());
+    }
+
+    #[test]
+    fn nested_list_and_inverse_list_are_errors() {
+        let tail = "fact step3 a Step\n  name \"s\"\n";
+        assert_eq!(list_at(&format!("fact x a Algo\n  steps list(list(step3))\n{tail}"), DiagnosticCode::LIST_VALUE), ["list(step3)"]);
+        assert_eq!(list_at(&format!("fact p a Person\n  is follower of list(a1)\nfact a1 a Algo\n"), DiagnosticCode::LIST_VALUE).len(), 1);
+    }
+
+    #[test]
+    fn typo_property_in_list_block_is_unknown_property() {
+        let src = "fact x a Algo\n  steps list([\n    a Step\n    nmae \"x\"\n  ])\n";
+        assert_eq!(list_at(src, DiagnosticCode::UNKNOWN_PROPERTY), ["nmae"]);
     }
 }

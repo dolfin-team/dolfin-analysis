@@ -64,7 +64,8 @@ pub struct Symbol {
 /// A triple between two facts, `subject property object`, asserted by a
 /// top-level fact line: `p x` in fact `s` gives `s p x`, `is p of x` in fact
 /// `s` gives `x p s`. Names are last segments (`a.b` → `b`), as S010 compares
-/// them. Values that are not names (literals, `[ … ]` blocks) give no link.
+/// them. Values that are not names (literals, `[ … ]` blocks, `list(…)`) give
+/// no link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FactLink {
     pub subject: String,
@@ -76,7 +77,8 @@ fn fact_value_id(v: &FactValue) -> Option<String> {
     match v {
         FactValue::Named { name, .. } => Some(name.last()),
         FactValue::Reference { name, .. } => Some(name.clone()),
-        FactValue::Literal { .. } | FactValue::Block { .. } => None,
+        // A list is one `rdf:List` node (`s p _:l`), not a link to its members.
+        FactValue::Literal { .. } | FactValue::Block { .. } | FactValue::List { .. } => None,
     }
 }
 

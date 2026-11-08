@@ -102,6 +102,8 @@ pub struct TypeIndex {
     symmetric: HashSet<PropId>,
     /// Properties with a `transitive` axiom.
     transitive: HashSet<PropId>,
+    /// `set of T` / `list of T` fields.
+    collections: HashMap<PropId, rowl::Collection>,
 }
 
 impl TypeIndex {
@@ -144,6 +146,9 @@ impl TypeIndex {
                             let pid = idx.intern_prop(ns, &has.name);
                             let (min, max) = bounds(has.cardinality.as_ref());
                             let values = scope.values(&idx.classes, &has.type_ref);
+                            if let Some(c) = has.collection {
+                                idx.collections.insert(pid, c);
+                            }
                             idx.add_domain_range(pid, &[id], &values);
                             merge(&mut own, (id, pid), min, max, values);
                         }
@@ -318,6 +323,18 @@ impl TypeIndex {
     /// Every value type `p` was declared with, across all declarations.
     pub fn range(&self, p: PropId) -> &[ValueType] {
         &self.range[p as usize]
+    }
+
+    /// The field's `set of` / `list of` collection, if any.
+    pub fn collection(&self, p: PropId) -> Option<rowl::Collection> {
+        self.collections.get(&p).copied()
+    }
+
+    /// Whether a fact literal fits `p`'s range (int widens to float), the
+    /// test the graph uses on asserted values. An empty range accepts all.
+    pub fn literal_fits(&self, p: PropId, lit: &rowl::Literal) -> bool {
+        let range = self.range(p);
+        range.is_empty() || node::value_fits(node::AssertedValue::Literal(facts::primitive(lit)), range)
     }
 
     /// Greatest lower bound of `a` and `b`: the most general classes that are

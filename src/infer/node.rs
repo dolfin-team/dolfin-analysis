@@ -269,7 +269,7 @@ fn check(idx: &TypeIndex, t: &Typing, p: PropId, value: AssertedValue, all: &[As
     Ok(())
 }
 
-fn value_fits(value: AssertedValue, range: &[ValueType]) -> bool {
+pub(crate) fn value_fits(value: AssertedValue, range: &[ValueType]) -> bool {
     // ponytail: a quantity range accepts anything, as it did while unresolved;
     // check literal kinds against it once facts carry a quantity kind.
     if range.iter().any(|v| matches!(v, ValueType::Quantity(_))) {

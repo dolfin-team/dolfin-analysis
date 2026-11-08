@@ -145,6 +145,11 @@ fn resolve_fact_value(value: &FactValue, cx: &Scope, out: &mut ResolvedFile) {
             }
             resolve_fact_assertions(assertions, cx, out);
         }
+        FactValue::List { items, .. } => {
+            for i in items {
+                resolve_fact_value(i, cx, out);
+            }
+        }
         // Literals, `:x` references and named values name no type or property.
         FactValue::Literal { .. } | FactValue::Reference { .. } | FactValue::Named { .. } => {}
     }

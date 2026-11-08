@@ -189,6 +189,11 @@ fn collect_fact_value(value: &FactValue, target: Target, out: &mut Vec<Span>) {
                 collect_fact_assertion(a, target, out);
             }
         }
+        FactValue::List { items, .. } => {
+            for i in items {
+                collect_fact_value(i, target, out);
+            }
+        }
         FactValue::Literal { .. } => {}
     }
 }
@@ -837,6 +842,16 @@ mod tests {
         assert_eq!(property, 3);
         // The `t1` object value is an individual, neither kind.
         assert_eq!(all, concept + property);
+    }
+
+    #[test]
+    fn finds_fact_inside_list_value() {
+        let src = "concept Algo:\n  has steps: list of Step\nconcept Step\nfact x a Algo\n  steps list(step3, [\n    a Step\n    next step3\n  ])\nfact step3 a Step\n";
+        let file = parse(src);
+        let refs = find_references_in_file(&file, "step3");
+        let texts: Vec<&str> = refs.iter().map(|s| &src[s.start.offset..s.end.offset]).collect();
+        // The list member and the reference inside the block member.
+        assert_eq!(texts, ["step3"; 2], "{refs:?}");
     }
 
     #[test]

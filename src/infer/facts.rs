@@ -103,7 +103,8 @@ impl FactGraph {
                 }
                 FactAssertion::Property { property, values, .. } => {
                     let props = scope.resolve(&idx.props, property);
-                    for v in values {
+                    // A list's members are each checked against the element type.
+                    for v in values.iter().flat_map(FactValue::members) {
                         let v = self.value(idx, scope, v);
                         self.graph.assert_prop(idx, n, &props, v);
                     }
@@ -139,6 +140,8 @@ impl FactGraph {
                 self.replay(idx, scope, m, assertions);
                 AssertedValue::Node(m)
             }
+            // Only reached for a nested list (S032): replay walks `members()`.
+            FactValue::List { .. } => AssertedValue::Literal(None),
         }
     }
 
@@ -158,7 +161,7 @@ impl FactGraph {
     }
 }
 
-pub(super) fn primitive(l: &Literal) -> Option<PrimitiveKind> {
+pub(crate) fn primitive(l: &Literal) -> Option<PrimitiveKind> {
     match l {
         Literal::Int { .. } => Some(PrimitiveKind::Int),
         Literal::Float { .. } => Some(PrimitiveKind::Float),
