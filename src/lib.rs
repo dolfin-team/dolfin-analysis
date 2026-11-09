@@ -31,6 +31,7 @@
 //! }
 //! ```
 
+mod declare_fix;
 pub mod diagnostics;
 pub mod index;
 pub mod infer;

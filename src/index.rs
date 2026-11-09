@@ -647,6 +647,13 @@ impl SymbolIndex {
         TypeIndex::build(files.iter().map(|(ns, f)| (ns, *f)))
     }
 
+    /// The concepts and properties of the project file indexed under `path`
+    /// (the same AST [`type_index`](Self::type_index) reads). Imports are
+    /// never indexed per file, so this is `None` for them.
+    pub fn file_schema(&self, path: &str) -> Option<&OntologyFile> {
+        self.by_file.get(path)?.schema.as_deref()
+    }
+
     /// Iterate all symbols across all files.
     pub fn iter(&self) -> impl Iterator<Item = &Symbol> {
         self.global.values()

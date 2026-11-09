@@ -37,7 +37,7 @@ use rowl::{
     Subject, ThenItem,
 };
 
-use crate::{index::{SymbolIndex, SymbolKind}, resolve::ResolvedFile};
+use crate::{declare_fix::{self, Asserted}, index::{SymbolIndex, SymbolKind}, resolve::ResolvedFile};
 
 // ── Validation entry point ────────────────────────────────────────────────────
 
@@ -403,7 +403,7 @@ fn validate_facts(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
         // §8 — forward/unknown fact references (`:name` with no qualifier)
         // and unknown property names (S004).
         let ctx = format!("fact `{}`", f.id);
-        check_fact_assertions(&f.assertions, f, &fact_ids, index, &types, file, &ctx, diags);
+        check_fact_assertions(&f.assertions, f, &fact_ids, index, &types, file, &ctx, true, diags);
     }
 }
 
@@ -803,12 +803,26 @@ fn check_fact_assertions(
     types: &crate::infer::TypeIndex,
     file: &OntologyFile,
     ctx: &str,
+    top_level: bool,
     diags: &mut Vec<Diagnostic>,
 ) {
     for assertion in assertions {
         match assertion {
             FactAssertion::Property { property, values, span } => {
-                check_property_qname(property, index, file, ctx, diags);
+                let unknown = check_property_qname(property, index, file, ctx, diags);
+                if top_level && unknown.is_some() {
+                    // Every value the fact gives this property: one field type fits all.
+                    let all: Vec<&FactValue> = assertions
+                        .iter()
+                        .filter_map(|a| match a {
+                            FactAssertion::Property { property: p, values, .. } if p.parts == property.parts => Some(values),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                    let fix = declare_fix::declare_property_fix(property, fact, Asserted::Values(&all), file, index);
+                    attach_declare_fix(diags, unknown, fix);
+                }
                 check_list_shape(property, values, *span, file, types, diags);
                 for v in values {
                     if !top_level {
@@ -818,7 +832,11 @@ fn check_fact_assertions(
                 }
             }
             FactAssertion::Inverse { property, value, .. } => {
-                check_property_qname(property, index, file, ctx, diags);
+                let unknown = check_property_qname(property, index, file, ctx, diags);
+                if top_level && unknown.is_some() {
+                    let fix = declare_fix::declare_property_fix(property, fact, Asserted::InverseOf(value), file, index);
+                    attach_declare_fix(diags, unknown, fix);
+                }
                 if let FactValue::List { span, .. } = value {
                     let p = property.last();
                     diags.push(list_value_error(format!("`is {p} of` takes one fact, not a `list(...)`"), *span));
@@ -829,6 +847,30 @@ fn check_fact_assertions(
             FactAssertion::TypeHint { .. } => {}
         }
     }
+}
+
+/// Put the "Declare property" fix on the S004 at `unknown`. `Diagnostic.fix`
+/// holds one fix: when the S004 already carries "Replace with …", the declare
+/// fix rides a companion hint on the same span. New pattern (no other check
+/// emits such a hint); it shows as a second S004 row in `radeau check` and
+/// MCP `get_problems`.
+/// Batch application: Agrafe's Problems-panel "Fix all" skips this companion
+/// hint (it is an alternative to the S004's own fix; see `fixes_of` in
+/// splash-web problems_panel.rs) and applies it only from its own row button.
+/// `radeau check --fix` never applies dolfin-analysis fixes. Two facts with the
+/// same unknown property get byte-identical declare edits; the panel's
+/// `non_overlapping_edits` keeps one copy.
+fn attach_declare_fix(diags: &mut Vec<Diagnostic>, unknown: Option<usize>, fix: Option<FixSuggestion>) {
+    let (Some(i), Some(fix)) = (unknown, fix) else { return };
+    if diags[i].fix.is_none() {
+        diags[i].fix = Some(fix);
+        return;
+    }
+    let hint = DiagnosticBuilder::hint(DiagnosticCode::UNKNOWN_PROPERTY, fix.description.clone())
+        .span_opt(diags[i].span)
+        .fix(fix)
+        .build();
+    diags.push(hint);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -866,7 +908,8 @@ fn check_fact_value_ref(
             );
         }
         FactValue::Block { assertions, .. } => {
-            check_fact_assertions(assertions, fact, known_ids, index, types, file, ctx, diags);
+            // Nested block: its owning concept is not the fact's, no declare fix.
+            check_fact_assertions(assertions, fact, known_ids, index, types, file, ctx, false, diags);
         }
         FactValue::List { items, .. } => {
             for i in items {
@@ -1982,28 +2025,28 @@ pub(crate) fn check_property_qname(
     file: &OntologyFile,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
-) {
+) -> Option<usize> {
     let is_property = |name: &str| {
         matches!(index.get(name).map(|s| &s.kind), Some(SymbolKind::Property))
     };
     if is_property(&property.last()) || is_property(&property.full()) {
-        return;
+        return None;
     }
     // A direct import's property: through its namespace, an alias, or a bare
     // name exactly one import defines.
     if crate::resolve::imported_property_iri(property, file, index).is_some() {
-        return;
+        return None;
     }
     // Skip prefixed names (e.g. `rdfs:label`) — may reference external vocabularies.
     if property.is_prefixed {
-        return;
+        return None;
     }
     // `rdfs.seeAlso` with no `rdfs` prefix of the file: irukame renders the
     // namespace `rdfs` as Turtle prefix `rdfs:`, which every output declares
     // as the standard vocabulary — the same term as `rdfs:seeAlso`.
     if let [ns, _] = property.parts.as_slice() {
         if rowl::package::is_standard_prefix(ns) && !file.prefixes.iter().any(|p| &p.alias == ns) {
-            return;
+            return None;
         }
     }
     let name = property.last();
@@ -2024,7 +2067,7 @@ pub(crate) fn check_property_qname(
                     .span_opt(property.span.map(Into::into))
                     .build(),
                 );
-                return;
+                return None;
             }
         }
     }
@@ -2044,6 +2087,7 @@ pub(crate) fn check_property_qname(
         }
     }
     diags.push(builder.build());
+    Some(diags.len() - 1)
 }
 
 /// Find the closest known property name to `name`, for a "did you mean …?"
@@ -3214,9 +3258,10 @@ fact zaventem a Stop
   nmae \"Zaventem\"
 "
         );
+        // Errors only: the fact also gets the "Declare property" companion hint.
         let fact_diags: Vec<_> = all_diags(&hand_written)
             .into_iter()
-            .filter(|d| d.code == DiagnosticCode::UNKNOWN_PROPERTY)
+            .filter(|d| d.code == DiagnosticCode::UNKNOWN_PROPERTY && d.severity == Severity::Error)
             .collect();
         assert_eq!(fact_diags.len(), 1);
         assert_eq!(diags[0].severity, fact_diags[0].severity);
@@ -3582,6 +3627,191 @@ fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCre
         let src = "prefix <http://other.org/x#> as x\nconcept Boss:\n  sub x:Anything\n";
         assert!(with_hr_import(src).is_empty());
     }
+
+    // ── S004 "Declare property" fix on a fact ───────────────────────────────
+
+    /// The declare fix of `src`'s first unknown property: on the S004 itself
+    /// or on its companion hint.
+    fn declare_fix(src: &str) -> Option<FixSuggestion> {
+        s004(src)
+            .into_iter()
+            .filter_map(|d| d.fix)
+            .find(|f| f.description.starts_with("Declare property"))
+    }
+
+    /// `src` with the fix's same-file edits applied, by byte offset.
+    fn apply(src: &str, fix: &FixSuggestion) -> String {
+        let mut out = src.to_owned();
+        let mut edits: Vec<_> = fix.edits.iter().collect();
+        edits.sort_by_key(|e| Reverse(e.span.start.offset));
+        for e in edits {
+            assert!(e.file.is_empty(), "same-file edit expected: {e:?}");
+            out.replace_range(e.span.start.offset..e.span.end.offset, &e.replacement);
+        }
+        out
+    }
+
+    /// Every diagnostic of a full analysis of `src` (validate + types).
+    fn analyzed(src: &str) -> Vec<Diagnostic> {
+        crate::analyze(parse(src)).diagnostics
+    }
+
+    fn assert_clean_after(src: &str) -> String {
+        let fix = declare_fix(src).expect("declare fix");
+        let out = apply(src, &fix);
+        let left = analyzed(&out);
+        assert!(left.is_empty(), "{out}\n{left:?}");
+        out
+    }
+
+    #[test]
+    fn s004_fact_unknown_property_offers_declare_has() {
+        let src = "concept Animal:\n  has name: string\nfact rex a Animal\n  weight 12\n";
+        let fix = declare_fix(src).expect("declare fix");
+        assert_eq!(fix.description, "Declare property `weight: int` in `Animal`");
+        assert_eq!(fix.edits.len(), 1);
+        assert_eq!(fix.edits[0].replacement, "\n  has weight: int");
+        let out = assert_clean_after(src);
+        assert!(out.starts_with("concept Animal:\n  has name: string\n  has weight: int\n"), "{out}");
+    }
+
+    #[test]
+    fn declare_bodyless_concept() {
+        let src = "concept Animal\nfact rex a Animal\n  weight 12\n";
+        let out = assert_clean_after(src);
+        assert!(out.starts_with("concept Animal:\n  has weight: int\nfact"), "{out}");
+        // `concept Animal:` with no body is not valid input.
+        assert!(parse_ontology("concept Animal:\n").ontology.is_none());
+    }
+
+    #[test]
+    fn typo_keeps_replace_and_adds_declare_hint() {
+        let src = "concept Animal:\n  has weight: int\nfact rex a Animal\n  wieght 12\n";
+        let d = s004(src);
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(d[0].fix.as_ref().unwrap().description, "Replace with `weight`");
+        assert_eq!(d[1].severity, Severity::Hint);
+        assert_eq!(d[1].span, d[0].span);
+        assert_eq!(d[1].fix.as_ref().unwrap().edits[0].replacement, "\n  has wieght: int");
+    }
+
+    #[test]
+    fn untyped_or_unknown_type_fact_no_declare_fix() {
+        // A fact always has a type (`fact f a T`): an untyped fact does not parse.
+        assert!(parse_ontology("fact f\n  weight 12\n").ontology.is_none());
+        for src in ["fact f a Nope\n  weight 12\n"] {
+            let d = s004(src);
+            assert_eq!(d.len(), 1, "{src}: {d:?}");
+            assert!(d[0].fix.is_none(), "{src}");
+        }
+    }
+
+    #[test]
+    fn insert_after_axioms_and_before_iri_name() {
+        let axiom = "concept Animal:\n  has parent: Animal\n    transitive\nfact rex a Animal\n  weight 12\n";
+        let out = assert_clean_after(axiom);
+        assert!(out.contains("    transitive\n  has weight: int\nfact"), "{out}");
+
+        let iri = "concept Animal:\n  has name: string\n    @iri_name <http://ex.org/name>\nfact rex a Animal\n  weight 12\n";
+        let out = assert_clean_after(iri);
+        assert!(out.starts_with("concept Animal:\n  has weight: int\n  has name: string\n"), "{out}");
+    }
+
+    #[test]
+    fn literal_type_mapping_uses_primitive_names() {
+        use rowl::PrimitiveKind as P;
+        let cases = [
+            ("\"x\"", P::String.name().to_owned()),
+            ("1.5", P::Float.name().to_owned()),
+            ("true", P::Boolean.name().to_owned()),
+            ("date(March 15th 2025)", P::Date.name().to_owned()),
+            ("list(1, 2)", format!("list of {}", P::Int.name())),
+            ("other", "Animal".to_owned()),
+        ];
+        for (value, ty) in cases {
+            let src = format!("concept Animal:\n  has name: string\nfact other a Animal\nfact rex a Animal\n  weight {value}\n");
+            let fix = declare_fix(&src).unwrap_or_else(|| panic!("{value}: no fix"));
+            assert_eq!(fix.edits[0].replacement, format!("\n  has weight: {ty}"), "{value}");
+            assert_clean_after(&src);
+        }
+        for value in ["<http://ex.org/x>", "quantity(12 kg)"] {
+            let src = format!("concept Animal:\n  has name: string\nfact rex a Animal\n  weight {value}\n");
+            assert!(declare_fix(&src).is_none(), "{value}");
+        }
+    }
+
+    #[test]
+    fn mixed_literals_fall_back_to_string_and_reanalyse_clean() {
+        let src = "concept Animal:\n  has name: string\nfact rex a Animal\n  weight 12\n  weight \"x\"\n";
+        // Both lines are S004; each sees every value of the fact.
+        let one_line = "concept Animal:\n  has name: string\nfact rex a Animal\n  weight 12, \"x\"\n";
+        assert_clean_after(one_line);
+        let fix = declare_fix(src).expect("declare fix");
+        assert_eq!(fix.edits[0].replacement, format!("\n  has weight: {}", rowl::PrimitiveKind::String.name()));
+        assert_clean_after(src);
+    }
+
+    #[test]
+    fn indent_follows_file_or_default() {
+        let four = "concept Animal:\n    has name: string\nfact rex a Animal\n  weight 12\n";
+        assert_eq!(declare_fix(four).unwrap().edits[0].replacement, "\n    has weight: int");
+        let four_bodyless = "concept Animal\nconcept Plant:\n    has name: string\nfact rex a Animal\n  weight 12\n";
+        assert_eq!(declare_fix(four_bodyless).unwrap().edits[0].replacement, ":\n    has weight: int");
+        let none = "concept Animal\nfact rex a Animal\n  weight 12\n";
+        let pad = " ".repeat(rowl::DEFAULT_INDENT);
+        assert_eq!(declare_fix(none).unwrap().edits[0].replacement, format!(":\n{pad}has weight: int"));
+    }
+
+    #[test]
+    fn name_clash_with_concept_gets_no_fix() {
+        let src = "concept Animal:\n  has name: string\nconcept Size\nfact rex a Animal\n  Size 12\n";
+        assert!(declare_fix(src).is_none());
+    }
+
+    #[test]
+    fn two_facts_same_unknown_property_identical_edits() {
+        let src = "concept Animal:\n  has name: string\nfact rex a Animal\n  weight 12\nfact tom a Animal\n  weight 3\n";
+        let fixes: Vec<_> = s004(src).into_iter().filter_map(|d| d.fix).collect();
+        assert_eq!(fixes.len(), 2);
+        let (a, b) = (&fixes[0].edits[0], &fixes[1].edits[0]);
+        assert_eq!((a.span, &a.replacement), (b.span, &b.replacement));
+        // One applied fix clears both (batch application is out of scope).
+        let out = assert_clean_after(src);
+        assert_eq!(out.matches("has weight").count(), 1);
+    }
+
+    #[test]
+    fn nested_block_gets_no_declare_fix() {
+        let src = "concept Animal:\n  has owner: Animal\nfact rex a Animal\n  owner [\n    weight 12\n  ]\n";
+        let d = s004(src);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].fix.is_none());
+    }
+
+    #[test]
+    fn query_unknown_property_gets_no_declare_fix() {
+        let src = "concept Animal:\n  has name: string\nquery q:\n  ?x a Animal\n    weight ?y\n";
+        assert!(declare_fix(src).is_none());
+    }
+
+    #[test]
+    fn inverse_gets_fix_only_when_range_resolves() {
+        // `is owns of alice`: `owns` is a field of alice's concept, holding a Pet.
+        let src = "concept Person:\n  has name: string\nconcept Pet\nfact alice a Person\nfact rex a Pet\n  is owns of alice\n";
+        let fix = declare_fix(src).expect("declare fix");
+        assert_eq!(fix.description, "Declare property `owns: Pet` in `Person`");
+        let out = assert_clean_after(src);
+        assert!(out.contains("  has name: string\n  has owns: Pet\n"), "{out}");
+        // Untyped current fact: no range, no fix.
+        let src = "concept Person:\n  has name: string\nfact alice a Person\nfact rex a Nope\n  is owns of alice\n";
+        assert!(declare_fix(src).is_none());
+        // `alice` not a fact of this file: no owner, no fix.
+        let src = "concept Person:\n  has name: string\nconcept Pet\nfact rex a Pet\n  is owns of bob\n";
+        assert!(declare_fix(src).is_none());
+        // ponytail: the parser yields `Named` for `is p of x`; `:x` (a
+        // `Reference`) points at the package namespace and gets no fix.
+    }
+
 }
 
 #[cfg(test)]
@@ -3852,4 +4082,5 @@ fact bob a Person
         let src = "fact x a Algo\n  steps list([\n    a Step\n    nmae \"x\"\n  ])\n";
         assert_eq!(list_at(src, DiagnosticCode::UNKNOWN_PROPERTY), ["nmae"]);
     }
+
 }

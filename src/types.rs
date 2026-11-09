@@ -152,7 +152,9 @@ fn check_restrictions(t: &TypeRef, file: &OntologyFile, index: &SymbolIndex, dia
                 .build(),
             ),
             None if crate::resolve::decided_by_alias_or_import(property, file, index) => {}
-            None => crate::validate::check_property_qname(property, index, file, "`with` restriction", diags),
+            None => {
+                crate::validate::check_property_qname(property, index, file, "`with` restriction", diags);
+            }
         }
     }
     for m in t.operands() {
