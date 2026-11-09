@@ -77,6 +77,8 @@ fn fact_value_id(v: &FactValue) -> Option<String> {
     match v {
         FactValue::Named { name, .. } => Some(name.last()),
         FactValue::Reference { name, .. } => Some(name.clone()),
+        // The asserted edge of an annotated value.
+        FactValue::Annotated { target, .. } => fact_value_id(target),
         // A list is one `rdf:List` node (`s p _:l`), not a link to its members.
         FactValue::Literal { .. } | FactValue::Block { .. } | FactValue::List { .. } => None,
     }
@@ -289,11 +291,16 @@ impl FileSymbols {
                 });
             }
         }
-        // Properties declared inline in a concept's `has` block are real
-        // properties too — index them so references in queries/rules/facts
-        // (S004) don't see them as unknown. A top-level `property` decl with
-        // the same name wins (richer detail), so don't clobber an existing one.
-        for has in &c.has_declarations {
+        self.insert_has_fields("property", c.name.get(), &c.has_declarations, path);
+    }
+
+    /// Properties declared inline in a `has` block (a concept's fields, or a
+    /// reified property's annotations) are real properties too: index them so
+    /// references in queries/rules/facts (S004) don't see them as unknown. A
+    /// top-level `property` decl with the same name wins (richer detail), so
+    /// don't clobber an existing one.
+    fn insert_has_fields(&mut self, kind: &str, owner: &str, fields: &[rowl::HasDeclaration], path: Option<&str>) {
+        for has in fields {
             if self.symbols.contains_key(&has.name) {
                 continue;
             }
@@ -301,12 +308,7 @@ impl FileSymbols {
                 name: has.name.clone(),
                 kind: SymbolKind::Property,
                 definition_span: has.span,
-                detail: format!(
-                    "property {} of {}: {}",
-                    has.name,
-                    c.name.get(),
-                    has.type_ref
-                ),
+                detail: format!("{kind} {} of {owner}: {}", has.name, has.type_ref),
                 file: path.map(str::to_owned),
                 dimension: dimension_of(&has.type_ref),
                 alias_of: None,
@@ -324,6 +326,7 @@ impl FileSymbols {
             dimension: p.ranges().next().and_then(dimension_of),
             alias_of: None,
         });
+        self.insert_has_fields("annotation", p.name.get(), &p.has, path);
     }
 
     fn insert_rule(&mut self, r: &RuleDef, path: Option<&str>) {

@@ -79,6 +79,9 @@ pub fn resolve_file(file: &OntologyFile, index: &SymbolIndex) -> ResolvedFile {
                 for t in p.domains().chain(p.ranges()) {
                     resolve_type_ref(t, &cx, &mut result);
                 }
+                for has in &p.has {
+                    resolve_has(has, &cx, &mut result);
+                }
             }
             Declaration::Rule(_) => {}
             Declaration::Fact(f) => resolve_fact(f, &cx, &mut result),
@@ -149,6 +152,10 @@ fn resolve_fact_value(value: &FactValue, cx: &Scope, out: &mut ResolvedFile) {
             for i in items {
                 resolve_fact_value(i, cx, out);
             }
+        }
+        FactValue::Annotated { target, annotations, .. } => {
+            resolve_fact_value(target, cx, out);
+            resolve_fact_assertions(annotations, cx, out);
         }
         // Literals, `:x` references and named values name no type or property.
         FactValue::Literal { .. } | FactValue::Reference { .. } | FactValue::Named { .. } => {}

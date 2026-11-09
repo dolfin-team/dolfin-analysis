@@ -117,10 +117,22 @@ name = "dolfin-analysis"
 version = "0.1.10"
 dependencies = [
  "dolfin-diagnostic 0.1.9",
+ "dolfin-query",
  "dolfin-units 0.1.9",
  "nucleo-matcher",
- "rowl",
+ "rowl 0.2.0",
  "thiserror",
+]
+
+[[package]]
+name = "dolfin-datetime"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "347b45545397cf38c86622474612bf8f7f42e312c481ea30bc832f56faa5d529"
+dependencies = [
+ "nom",
+ "thiserror",
+ "time",
 ]
 
 [[package]]
@@ -147,6 +159,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ca3a6d7b07afb99df75e8efc8ae9591048d33ae5894e3d07fe17e3fdd4c00e9"
 dependencies = [
  "nucleo-matcher",
+]
+
+[[package]]
+name = "dolfin-query"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "446878bbd70af215ada019c42c9b536a62bd3c279001faf95e75fee0152c6005"
+dependencies = [
+ "dolfin-datetime 0.1.9",
+ "rowl 0.1.10",
 ]
 
 [[package]]
@@ -535,12 +557,28 @@ checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
 
 [[package]]
 name = "rowl"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e50e4b039584fc4fafd95cf6b57d29c66cc675c8465c21d38549e66a914a676"
+dependencies = [
+ "dolfin-datetime 0.1.9",
+ "dolfin-diagnostic 0.1.9",
+ "dolfin-units 0.1.9",
+ "lalrpop",
+ "lalrpop-util",
+ "logos",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "rowl"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d72079d35330bc45162fa60a292cbcb8b2f3a1084b819106eb330ea83d73655c"
 dependencies = [
  "csv",
- "dolfin-datetime",
+ "dolfin-datetime 0.2.1",
  "dolfin-diagnostic 0.2.0",
  "dolfin-units 0.2.0",
  "lalrpop",

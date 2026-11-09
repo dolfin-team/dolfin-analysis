@@ -29,7 +29,7 @@ pub fn check_types(file: &OntologyFile, index: &SymbolIndex) -> Vec<Diagnostic> 
             Declaration::Concept(c) => {
                 c.parents.iter().chain(&c.equivalent_to).chain(c.has_declarations.iter().map(|h| &h.type_ref)).collect()
             }
-            Declaration::Property(p) => p.domains().chain(p.ranges()).collect(),
+            Declaration::Property(p) => p.domains().chain(p.ranges()).chain(p.has.iter().map(|h| &h.type_ref)).collect(),
             _ => vec![],
         };
         for t in type_refs {
@@ -66,6 +66,11 @@ pub fn check_types(file: &OntologyFile, index: &SymbolIndex) -> Vec<Diagnostic> 
                 }
                 if let Some(card) = &p.range_cardinality {
                     check_cardinality(card, p.span, &mut diags);
+                }
+                for has in &p.has {
+                    if let Some(card) = &has.cardinality {
+                        check_cardinality(card, has.span, &mut diags);
+                    }
                 }
             }
 

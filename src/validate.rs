@@ -14,6 +14,14 @@
 //! - **S030** `symmetric` / `transitive` axiom while the `reasoning` line leaves OWL off
 //! - **S031** Rule that only restates a `symmetric` / `transitive` / `inverse of`
 //!   axiom (warning + delete fix; hint to enable OWL when OWL is off)
+//! - **S033** `inverse of` pair where both properties have `has` annotation lines
+//! - **S034** `transitive` on a reified property (`has` lines / `via`)
+//! - **S035** `reflexive` on a reified property with a required annotation
+//! - **S036** `symmetric` property whose domain and range cardinalities differ (warning)
+//! - **S037** `sub r` on a non-reified property, `r` reified with a required annotation
+//! - **S038** Annotated fact edge `p x [q v]`, or pattern bracket `?s p ?o [q ?v]` in a
+//!   query / rule `match:`, that does not fit reified property `p`
+//! - **S039** `symmetric` reified property whose domain and range differ (warning)
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -48,10 +56,11 @@ pub fn validate(
     validate_facts(file, index, &mut diags);
     check_owl_off(file, index, &mut diags);
     check_rule_restates_axiom(file, index, &mut diags);
+    check_reified_properties(file, index, &mut diags);
     validate_mappings(file, index, &mut diags);
     validate_exports(file, index, &mut diags);
     validate_queries(file, index, &units, &mut diags);
-    validate_rules(file, index, &mut diags);
+    validate_rules(file, index, &units, &mut diags);
     check_temporals(file, &units, &mut diags);
     check_dimensions(file, index, &units, &mut diags);
     diags
@@ -90,9 +99,7 @@ fn check_dimension_assertions(
                     if let Some(expected) = expected {
                         check_dimension_value(v, &property.last(), expected, units, diags);
                     }
-                    if let FactValue::Block { assertions, .. } = v {
-                        check_dimension_assertions(assertions, index, units, diags);
-                    }
+                    check_dimension_assertions(v.nested_assertions(), index, units, diags);
                 }
             }
             FactAssertion::Inverse { property, value, .. } => {
@@ -100,9 +107,7 @@ fn check_dimension_assertions(
                 if let Some(expected) = expected {
                     check_dimension_value(value, &property.last(), expected, units, diags);
                 }
-                if let FactValue::Block { assertions, .. } = value {
-                    check_dimension_assertions(assertions, index, units, diags);
-                }
+                check_dimension_assertions(value.nested_assertions(), index, units, diags);
             }
             FactAssertion::TypeHint { .. } => {}
         }
@@ -221,6 +226,10 @@ fn check_temporals(file: &OntologyFile, units: &UnitRegistry, diags: &mut Vec<Di
                 }
             }
             FactValue::Block { assertions, .. } => push_assertions(assertions, &mut stack),
+            FactValue::Annotated { target, annotations, .. } => {
+                stack.push(target);
+                push_assertions(annotations, &mut stack);
+            }
             _ => {}
         }
     }
@@ -371,6 +380,7 @@ fn validate_facts(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
     for decl in &file.declarations {
         let Declaration::Fact(f) = decl else { continue };
         check_required_fields(f, file, &types, &entailed, diags);
+        check_edge_annotations(f, file, &types, diags);
 
         // §7.1 — each type name must resolve to a known concept.
         for type_qn in &f.types {
@@ -536,6 +546,156 @@ fn check_owl_off(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diagn
     }
 }
 
+/// **S033–S037, S039** — static checks on reified properties (`has` lines / `via`);
+/// S036 applies to every symmetric property.
+fn check_reified_properties(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diagnostic>) {
+    use rowl::PropertyAxiom;
+    let props: Vec<&rowl::PropertyDef> =
+        file.declarations.iter().filter_map(|d| if let Declaration::Property(p) = d { Some(p) } else { None }).collect();
+    let has_sub = |axs: &[PropertyAxiom]| axs.iter().any(|a| matches!(a, PropertyAxiom::Sub { .. }));
+    let sites = sub_sites(file);
+    if props.iter().all(|p| p.axioms.is_empty()) && !sites.iter().any(|(_, axs, _)| has_sub(axs)) {
+        return;
+    }
+    let types = index.type_index();
+    let ns = QualifiedName::default(); // as check_rule_restates_axiom
+    // (full name, reified info) of every property `q` may name.
+    let reified = |q: &QualifiedName| -> Vec<(String, crate::infer::Reified)> {
+        types
+            .props_for(&ns, file, q)
+            .into_iter()
+            .filter_map(|id| types.reified(id).map(|r| (types.prop_name(id).to_owned(), r.clone())))
+            .collect()
+    };
+    // The link owner (see `TypeIndex::link_owner`) of property `name` declared here.
+    let link_owner = |name: &str| {
+        types.props_for(&ns, file, &QualifiedName::from_single(name.to_owned())).into_iter().find_map(|id| types.link_owner(id))
+    };
+    let error = |code, msg: String, help: &str, a: &PropertyAxiom| {
+        DiagnosticBuilder::error(code, msg).help(help).span_opt(a.span().map(Into::into)).build()
+    };
+
+    for (name, axioms, owner_reified) in sites {
+        if owner_reified {
+            continue;
+        }
+        for a in axioms {
+            let PropertyAxiom::Sub { property, .. } = a else { continue };
+            if let Some((r, info)) = reified(property).into_iter().find(|(_, r)| r.required_annotation.is_some()) {
+                let q = info.required_annotation.unwrap_or_default();
+                diags.push(error(
+                    DiagnosticCode::SUB_OF_REIFIED,
+                    format!("`{name}` is a sub-property of `{r}`, which requires annotation `{q}`: its links would have no `{q}`"),
+                    "reify it with the same `has` lines, or make the annotation `optional`",
+                    a,
+                ));
+            }
+        }
+    }
+
+    for p in props {
+        let name = p.name.get();
+        for a in &p.axioms {
+            match a {
+                PropertyAxiom::InverseOf { property, .. } if !p.has.is_empty() => {
+                    if let Some((q, _)) = reified(property).into_iter().find(|(_, r)| r.has_lines) {
+                        diags.push(error(
+                            DiagnosticCode::INVERSE_BOTH_ANNOTATED,
+                            format!("`{name}` and `{q}` both declare `has` annotations: an `inverse of` pair shares one link"),
+                            "declare the annotations on one side only",
+                            a,
+                        ));
+                    }
+                }
+                // Both gated on the link `p`'s edges have: its own, or the
+                // reified property it is `inverse of`. A plain `sub r` of a
+                // reified `r` has no links (S037 covers a required annotation).
+                PropertyAxiom::Transitive { .. } => {
+                    let Some(owner) = link_owner(name) else { continue };
+                    let why = if p.is_reified() {
+                        "reified (`has` lines / `via`)".to_owned()
+                    } else {
+                        format!("the inverse of reified `{}` (they share one link)", types.prop_name(owner))
+                    };
+                    diags.push(error(
+                        DiagnosticCode::REIFIED_TRANSITIVE,
+                        format!("`{name}` is {why}: it cannot be `transitive`, chaining would invent links without annotations"),
+                        "drop `transitive`, or write a rule that builds the chained links with their annotations",
+                        a,
+                    ))
+                }
+                PropertyAxiom::Reflexive { .. } => {
+                    let Some(owner) = link_owner(name) else { continue };
+                    let Some((origin, h)) = types.effective_required(owner) else { continue };
+                    let q = &h.name;
+                    let what = if origin == owner && p.is_reified() {
+                        format!("its annotation `{q}` is required")
+                    } else {
+                        format!("it inherits required annotation `{q}` from `{}`", types.prop_name(origin))
+                    };
+                    diags.push(error(
+                        DiagnosticCode::REIFIED_REFLEXIVE_REQUIRED,
+                        format!("`{name}` is reflexive but {what}: the implied `x {name} x` links would have no `{q}`"),
+                        "make the annotation `optional` or `any`, or drop `reflexive`",
+                        a,
+                    ));
+                }
+                PropertyAxiom::Symmetric { .. } => {
+                    let (d, r) = (p.domains().next().map(ToString::to_string), p.ranges().next().map(ToString::to_string));
+                    if p.is_reified() && d != r {
+                        let show = |t: Option<String>| t.unwrap_or_else(|| "none".to_owned());
+                        diags.push(
+                            DiagnosticBuilder::warning(
+                                DiagnosticCode::SYMMETRIC_SIDES_MISMATCH,
+                                format!("`{name}` is symmetric and reified but its domain (`{}`) differs from its range (`{}`)", show(d), show(r)),
+                            )
+                            .help("a symmetric link's source / target order means nothing: give both sides the same type")
+                            .span_opt(a.span().map(Into::into))
+                            .build(),
+                        );
+                    }
+                    let (dc, rc) = (p.domain_cardinality.as_ref(), p.range_cardinality.as_ref());
+                    if crate::infer::bounds(dc) != crate::infer::bounds(rc) {
+                        let show = |c: Option<&rowl::Cardinality>| c.map_or_else(|| "none".to_owned(), |c| c.to_string());
+                        diags.push(
+                            DiagnosticBuilder::warning(
+                                DiagnosticCode::SYMMETRIC_CARDINALITY_MISMATCH,
+                                format!(
+                                    "`{name}` is symmetric but its domain cardinality (`{}`) differs from its range cardinality (`{}`)",
+                                    show(dc),
+                                    show(rc)
+                                ),
+                            )
+                            .help("a symmetric link counts the same both ways: give both sides the same cardinality")
+                            .span_opt(a.span().map(Into::into))
+                            .build(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `(owner name, axioms, owner is reified)` for every site that can carry
+/// `sub`: standalone properties, their annotation bodies and concept fields.
+/// Only S037 reads annotation bodies: nothing else sees their axioms.
+fn sub_sites(file: &OntologyFile) -> Vec<(&str, &[rowl::PropertyAxiom], bool)> {
+    let mut out = Vec::new();
+    for decl in &file.declarations {
+        match decl {
+            Declaration::Property(p) => {
+                out.push((p.name.get().as_str(), &p.axioms[..], p.is_reified()));
+                out.extend(p.has.iter().map(|h| (h.name.as_str(), &h.axioms[..], false)));
+            }
+            Declaration::Concept(c) => out.extend(c.has_declarations.iter().map(|h| (h.name.as_str(), &h.axioms[..], false))),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// **S031** — a rule whose whole body is one of
 /// - `?a p ?b` ⇒ `?b p ?a` with `p` symmetric,
 /// - `?a p ?b`, `?b p ?c` ⇒ `?a p ?c` with `p` transitive,
@@ -651,6 +811,9 @@ fn check_fact_assertions(
                 check_property_qname(property, index, file, ctx, diags);
                 check_list_shape(property, values, *span, file, types, diags);
                 for v in values {
+                    if !top_level {
+                        nested_edge_error(v, diags);
+                    }
                     check_fact_value_ref(v, fact, known_ids, index, types, file, ctx, diags);
                 }
             }
@@ -660,6 +823,7 @@ fn check_fact_assertions(
                     let p = property.last();
                     diags.push(list_value_error(format!("`is {p} of` takes one fact, not a `list(...)`"), *span));
                 }
+                nested_edge_error(value, diags);
                 check_fact_value_ref(value, fact, known_ids, index, types, file, ctx, diags);
             }
             FactAssertion::TypeHint { .. } => {}
@@ -706,7 +870,21 @@ fn check_fact_value_ref(
         }
         FactValue::List { items, .. } => {
             for i in items {
+                nested_edge_error(i, diags);
                 check_fact_value_ref(i, fact, known_ids, index, types, file, ctx, diags);
+            }
+        }
+        // Annotation names are checked by `check_edge_annotations` (no S004
+        // on top of its error); their values like any value.
+        FactValue::Annotated { target, annotations, .. } => {
+            check_fact_value_ref(target, fact, known_ids, index, types, file, ctx, diags);
+            for v in annotations.iter().flat_map(|a| match a {
+                FactAssertion::Property { values, .. } => values.as_slice(),
+                FactAssertion::Inverse { value, .. } => std::slice::from_ref(value),
+                FactAssertion::TypeHint { .. } => &[],
+            }) {
+                nested_edge_error(v, diags);
+                check_fact_value_ref(v, fact, known_ids, index, types, file, ctx, diags);
             }
         }
         // A bare name is a fact, an enum member or a concept, from any file of
@@ -791,6 +969,178 @@ fn check_list_shape(
             }
         }
     }
+}
+
+/// **S038** — the annotated edges `p x [q v]` on a fact's direct lines,
+/// against reified property `p` (its `has` lines). A plain edge `p x` needs
+/// every annotation optional.
+fn check_edge_annotations(
+    f: &rowl::ast::FactDef,
+    file: &OntologyFile,
+    types: &crate::infer::TypeIndex,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let ns = QualifiedName::default(); // as check_list_shape
+    for a in &f.assertions {
+        let FactAssertion::Property { property, values, .. } = a else { continue };
+        let props = types.props_for(&ns, file, property);
+        let links: Vec<_> = props.iter().filter_map(|&p| types.reified(p)).collect();
+        let p = property.last();
+        match links[..] {
+            // Unknown property: S004 reports it.
+            [] if props.is_empty() => {}
+            [] => {
+                for v in values {
+                    if let FactValue::Annotated { span, .. } = v {
+                        let msg = dolfin_query::not_reified_msg(&p);
+                        diags.push(edge_annotation_error(msg, *span));
+                    }
+                }
+            }
+            [link] => {
+                for v in values {
+                    check_edge(&p, link, v, types, diags);
+                }
+            }
+            // ponytail: several reified properties under one name; checked
+            // once namespaces reach the validator.
+            _ => {}
+        }
+    }
+}
+
+/// One value of reified property `p` (see [`check_edge_annotations`]).
+fn check_edge(
+    p: &str,
+    link: &crate::infer::Reified,
+    v: &FactValue,
+    types: &crate::infer::TypeIndex,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let FactValue::Annotated { target, annotations, span } = v else {
+        if let Some(q) = link.annotations.iter().find(|a| a.min > 0) {
+            let x = edge_target_text(v);
+            let msg = format!("`{p}` has required annotations: write `{p} {x} [{} …]`", q.name);
+            diags.push(edge_annotation_error(msg, v.span()));
+        }
+        return;
+    };
+    let declared = || link.annotations.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for a in annotations {
+        let FactAssertion::Property { property, values, span: line } = a else {
+            let (FactAssertion::Inverse { span, .. } | FactAssertion::TypeHint { span, .. } | FactAssertion::Property { span, .. }) = a;
+            let msg = format!("an annotation of `{p}` is `name value`: no `a X` or `is … of` in `[ … ]`");
+            diags.push(edge_annotation_error(msg, *span));
+            continue;
+        };
+        let name = property.last();
+        let Some(ann) = link.annotations.iter().find(|x| x.name == name) else {
+            let msg = dolfin_query::unknown_annotation_msg(&name, p, &declared());
+            diags.push(edge_annotation_error(msg, property.span.or(*line)));
+            continue;
+        };
+        *counts.entry(ann.name.as_str()).or_default() += values.len();
+        for val in values {
+            if let FactValue::Literal { value, span } = val {
+                if !types.literal_fits(ann.prop, value) {
+                    diags.push(edge_annotation_error(dolfin_query::literal_misfit_msg(&name), *span));
+                }
+            }
+        }
+    }
+    for ann in &link.annotations {
+        let n = counts.get(ann.name.as_str()).copied().unwrap_or(0);
+        if n < ann.min {
+            let x = edge_target_text(target);
+            let msg = format!("missing required annotation `{}` of `{p}` on `{x}`", ann.name);
+            diags.push(edge_annotation_error(msg, *span));
+        }
+        if let Some(max) = ann.max.filter(|&m| n > m) {
+            diags.push(edge_annotation_error(format!("at most {max} `{}` on one `{p}` edge", ann.name), *span));
+        }
+    }
+}
+
+/// How an edge target reads in a message: its name, else `…`.
+fn edge_target_text(v: &FactValue) -> String {
+    match v {
+        FactValue::Named { name, .. } => name.full(),
+        FactValue::Reference { qualifier: Some(q), name, .. } => format!("{q}:{name}"),
+        FactValue::Reference { qualifier: None, name, .. } => format!(":{name}"),
+        _ => "…".to_owned(),
+    }
+}
+
+/// S038 on an annotated edge nested in a block, list, annotation or `is … of`.
+fn nested_edge_error(v: &FactValue, diags: &mut Vec<Diagnostic>) {
+    if let FactValue::Annotated { span, .. } = v {
+        diags.push(edge_annotation_error("an annotated edge must be a direct line of a fact".to_owned(), *span));
+    }
+}
+
+/// **S038** on `p o [ … ]` in a query or rule `match:`: `p` must own links
+/// (reified, or the `inverse of` partner of one), and each item be
+/// `name value` / `name [ … ]` with `name` one of the links' annotations
+/// (own, `sub` parents', partners') and a literal value fitting its range.
+/// `min` / `max` are not checked: a pattern reads, it does not assert.
+fn check_pattern_annotations(
+    property: &QualifiedName,
+    block: &ConstraintBlock,
+    index: &SymbolIndex,
+    file: &OntologyFile,
+    units: &UnitRegistry,
+    diags: &mut Vec<Diagnostic>,
+) {
+    // ponytail: one TypeIndex per bracket; share one per file if brackets get common.
+    let types = index.type_index();
+    let props = types.props_for(&QualifiedName::default(), file, property);
+    let owners: Vec<_> = props.iter().filter(|&&p| types.link_owner(p).is_some()).copied().collect();
+    let p = property.full();
+    let pid = match owners[..] {
+        // Unknown property: S004 reports it.
+        [] if props.is_empty() => return,
+        [] => return diags.push(edge_annotation_error(dolfin_query::not_reified_msg(&p), block.span)),
+        [pid] => pid,
+        _ => return diags.push(edge_annotation_error(dolfin_query::ambiguous_reified_msg(&p), property.span.or(block.span))),
+    };
+    let anns = types.effective_annotations(pid);
+    let declared = || anns.iter().map(|(_, a)| a.name.as_str()).collect::<Vec<_>>().join(", ");
+    for c in &block.constraints {
+        let (name, value, inner, span) = match c {
+            Constraint::PropertyValue { property, value, span } => (property, Some(value), None, span),
+            Constraint::PropertyConstraint { property, block, span } => (property, None, Some(block), span),
+            _ => {
+                diags.push(edge_annotation_error(dolfin_query::bracket_item_msg(&p), block.span));
+                continue;
+            }
+        };
+        let n = name.last();
+        let Some((_, ann)) = anns.iter().find(|(_, a)| a.name == n) else {
+            diags.push(edge_annotation_error(dolfin_query::unknown_annotation_msg(&n, &p, &declared()), name.span.or(*span)));
+            continue;
+        };
+        let literals = value.into_iter().filter_map(|v| match v {
+            Object::Literal { value: Expr::Literal { value, span }, .. } => Some((value, span)),
+            _ => None,
+        });
+        let compared = inner.into_iter().flat_map(|b| &b.constraints).filter_map(|c| match c {
+            Constraint::Comparison { value: Expr::Literal { value, span }, .. } => Some((value, span)),
+            _ => None,
+        });
+        for (lit, at) in literals.chain(compared) {
+            if !types.literal_fits(ann.prop, lit) {
+                diags.push(edge_annotation_error(dolfin_query::literal_misfit_msg(&n), at.or(*span)));
+            }
+        }
+        if let Some(b) = inner {
+            check_comparison_dimensions(Some(name), b, index, units, diags);
+        }
+    }
+}
+
+fn edge_annotation_error(msg: String, span: Option<rowl::error::Span>) -> Diagnostic {
+    DiagnosticBuilder::error(DiagnosticCode::EDGE_ANNOTATION, msg).span_opt(span.map(Into::into)).build()
 }
 
 fn list_value_error(msg: String, span: Option<rowl::error::Span>) -> Diagnostic {
@@ -1149,6 +1499,10 @@ fn check_property_patterns(
             | PropertyPattern::Inverse { property, .. } => {
                 check_property_qname(property, index, file, ctx, diags);
             }
+            PropertyPattern::AnnotatedValue { property, annotations, .. } => {
+                check_property_qname(property, index, file, ctx, diags);
+                check_pattern_annotations(property, annotations, index, file, units, diags);
+            }
             PropertyPattern::Constrained { property, block, .. } => {
                 check_property_qname(property, index, file, ctx, diags);
                 check_comparison_dimensions(Some(property), block, index, units, diags);
@@ -1234,11 +1588,11 @@ fn check_comparison_dimensions(
 
 // ── Rule property validation (S004) ──────────────────────────────────────────
 
-fn validate_rules(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diagnostic>) {
+fn validate_rules(file: &OntologyFile, index: &SymbolIndex, units: &UnitRegistry, diags: &mut Vec<Diagnostic>) {
     for decl in &file.declarations {
         let Declaration::Rule(r) = decl else { continue };
         let ctx = format!("rule `{}`", r.name);
-        check_rule(r, index, file, &ctx, &HashSet::new(), diags);
+        check_rule(r, index, file, units, &ctx, &HashSet::new(), diags);
     }
 }
 
@@ -1246,6 +1600,7 @@ fn check_rule(
     r: &rowl::ast::RuleDef,
     index: &SymbolIndex,
     file: &OntologyFile,
+    units: &UnitRegistry,
     ctx: &str,
     outer_bound: &HashSet<String>,
     diags: &mut Vec<Diagnostic>,
@@ -1262,7 +1617,7 @@ fn check_rule(
     }
 
     for pattern in &r.match_block.patterns {
-        check_rule_pattern(pattern, index, file, ctx, diags);
+        check_rule_pattern(pattern, index, file, units, ctx, diags);
     }
     check_rule_aggregates(&r.match_block.patterns, outer_bound, ctx, diags);
     for item in &r.then_block.items {
@@ -1276,7 +1631,7 @@ fn check_rule(
                 check_then_subject(subject, &bound, ctx, diags);
             }
             ThenItem::NestedRule { rule } => {
-                check_rule(rule, index, file, ctx, &bound, diags);
+                check_rule(rule, index, file, units, ctx, &bound, diags);
             }
         }
     }
@@ -1291,6 +1646,11 @@ fn collect_pattern_vars(pattern: &Pattern, out: &mut HashSet<String>) {
         | Pattern::PathTriple { subject, object, .. } => {
             collect_subject_vars(subject, out);
             collect_object_vars(object, out);
+        }
+        Pattern::AnnotatedTriple { subject, object, annotations, .. } => {
+            collect_subject_vars(subject, out);
+            collect_object_vars(object, out);
+            collect_block_vars(annotations, out);
         }
         Pattern::Type { subject, .. } => collect_subject_vars(subject, out),
         Pattern::Quantified { variable, constraint, patterns, .. } => {
@@ -1366,6 +1726,7 @@ fn check_rule_aggregates(
                         matches!(subject, Subject::Constraint { .. }) || matches!(object, Object::Constraint { .. })
                     }
                     Pattern::Type { subject, .. } => matches!(subject, Subject::Constraint { .. }),
+                    // Anything else, the link node of a `?s p ?o [ … ]` included, is local.
                     _ => true,
                 });
             if kind.n3_reader(local).is_none() {
@@ -1544,6 +1905,7 @@ fn check_rule_pattern(
     pattern: &Pattern,
     index: &SymbolIndex,
     file: &OntologyFile,
+    units: &UnitRegistry,
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -1551,12 +1913,16 @@ fn check_rule_pattern(
         Pattern::Triple { property, .. } => {
             check_property_qname(property, index, file, ctx, diags);
         }
+        Pattern::AnnotatedTriple { property, annotations, .. } => {
+            check_property_qname(property, index, file, ctx, diags);
+            check_pattern_annotations(property, annotations, index, file, units, diags);
+        }
         Pattern::Quantified { constraint, patterns, .. } => {
             if let Some(block) = constraint {
                 check_constraint_block(block, index, file, ctx, diags);
             }
             for p in patterns {
-                check_rule_pattern(p, index, file, ctx, diags);
+                check_rule_pattern(p, index, file, units, ctx, diags);
             }
         }
         Pattern::Inverse { property, object, .. } => {
@@ -1572,7 +1938,7 @@ fn check_rule_pattern(
         }
         Pattern::Aggregate { patterns, .. } => {
             for p in patterns {
-                check_rule_pattern(p, index, file, ctx, diags);
+                check_rule_pattern(p, index, file, units, ctx, diags);
             }
         }
         Pattern::Filter { block, .. } => check_constraint_block(block, index, file, ctx, diags),

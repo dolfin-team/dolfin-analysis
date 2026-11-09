@@ -104,6 +104,34 @@ pub struct TypeIndex {
     transitive: HashSet<PropId>,
     /// `set of T` / `list of T` fields.
     collections: HashMap<PropId, rowl::Collection>,
+    /// Reified standalone properties (`has` lines / `via`).
+    reified: HashMap<PropId, Reified>,
+    /// `sub r` targets of each property, in declared order.
+    supers: HashMap<PropId, Vec<PropId>>,
+}
+
+/// What the checks need to know of a reified property (see `validate::check_reified_properties`).
+#[derive(Debug, Clone)]
+pub struct Reified {
+    /// It has `has` annotation lines (not only a `via`).
+    pub has_lines: bool,
+    /// Name of its first required annotation ([`rowl::PropertyDef::required_annotation`]).
+    pub required_annotation: Option<String>,
+    /// The `via Name` link class, when it resolves to one class.
+    pub via: Option<ClassId>,
+    /// Its annotations ([`rowl::PropertyDef::annotations`]), in source order.
+    pub annotations: Vec<EdgeAnnotation>,
+}
+
+/// One `has q: c3 R` annotation of a reified property. `prop` is the
+/// namespace-wide `q` (the IRI irukame emits): a concept field `q` in the same
+/// namespace shares it, and its range.
+#[derive(Debug, Clone)]
+pub struct EdgeAnnotation {
+    pub prop: PropId,
+    pub name: String,
+    pub min: usize,
+    pub max: Option<usize>,
 }
 
 impl TypeIndex {
@@ -155,6 +183,27 @@ impl TypeIndex {
                     }
                     Declaration::Property(p) => {
                         let pid = idx.intern_prop(ns, p.name.get());
+                        if p.is_reified() {
+                            let required_annotation = p.required_annotation().map(|h| h.name.clone());
+                            let via = p.via.as_ref().and_then(|v| match scope.resolve(&idx.classes, &QualifiedName::from_single(v.get().clone()))[..] {
+                                [c] => Some(c),
+                                _ => None,
+                            });
+                            let annotations = p
+                                .annotations()
+                                .map(|has| {
+                                    let prop = idx.intern_prop(ns, &has.name);
+                                    let values = scope.values(&idx.classes, &has.type_ref);
+                                    idx.add_domain_range(prop, &[], &values);
+                                    let (min, max) = bounds(has.cardinality.as_ref());
+                                    EdgeAnnotation { prop, name: has.name.clone(), min, max }
+                                })
+                                .collect();
+                            idx.reified.insert(
+                                pid,
+                                Reified { has_lines: !p.has.is_empty(), required_annotation, via, annotations },
+                            );
+                        }
                         // An absent side constrains nothing.
                         let domain = p.domains().next().map_or_else(Vec::new, |d| scope.classes(&idx.classes, d));
                         let values = p.ranges().next().map_or_else(Vec::new, |r| scope.values(&idx.classes, r));
@@ -202,6 +251,14 @@ impl TypeIndex {
                             for q in scope.resolve(&idx.props, property) {
                                 idx.inverses.entry(pid).or_default().insert(q);
                                 idx.inverses.entry(q).or_default().insert(pid);
+                            }
+                        }
+                        PropertyAxiom::Sub { property, .. } => {
+                            let supers = idx.supers.entry(pid).or_default();
+                            for r in scope.resolve(&idx.props, property) {
+                                if !supers.contains(&r) {
+                                    supers.push(r);
+                                }
                             }
                         }
                         _ => {}
@@ -276,6 +333,11 @@ impl TypeIndex {
     }
 
     /// Fully qualified name of a property.
+    /// The reified info of a standalone property with `has` lines or a `via`.
+    pub fn reified(&self, p: PropId) -> Option<&Reified> {
+        self.reified.get(&p)
+    }
+
     pub fn prop_name(&self, id: PropId) -> &str {
         &self.props.full[id as usize]
     }
@@ -284,6 +346,51 @@ impl TypeIndex {
     /// `inverse of`.
     pub fn inverses(&self, p: PropId) -> impl Iterator<Item = PropId> + '_ {
         self.inverses.get(&p).into_iter().flatten().copied()
+    }
+
+    /// The `sub r` targets of `p`, in declared order.
+    pub fn supers(&self, p: PropId) -> &[PropId] {
+        self.supers.get(&p).map_or(&[], Vec::as_slice)
+    }
+
+    /// The reified property whose link `p`'s edges have: `p` itself, or the
+    /// reified property `p` is `inverse of` (the pair shares one link; the
+    /// first by name if several). `None` for a property without links.
+    pub fn link_owner(&self, p: PropId) -> Option<PropId> {
+        if self.reified.contains_key(&p) {
+            return Some(p);
+        }
+        self.inverses(p).filter(|q| self.reified.contains_key(q)).min_by_key(|&q| self.prop_name(q))
+    }
+
+    /// The annotations `p`'s links carry, with the reified property declaring
+    /// each: its own, then (recursively) those of its inverse partners (the
+    /// same link) and of its `sub` parents, which hold on its links too.
+    /// Partners sorted by name, parents in declared order; cycles stop.
+    pub fn effective_annotations(&self, p: PropId) -> Vec<(PropId, &EdgeAnnotation)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![p];
+        while let Some(q) = stack.pop() {
+            if !seen.insert(q) {
+                continue;
+            }
+            if let Some(r) = self.reified.get(&q) {
+                out.extend(r.annotations.iter().map(|a| (q, a)));
+            }
+            let mut partners: Vec<PropId> = self.inverses(q).collect();
+            partners.sort_by_key(|&x| self.prop_name(x));
+            // Popped last-in first: push parents, then partners, reversed.
+            stack.extend(self.supers(q).iter().rev().copied());
+            stack.extend(partners.into_iter().rev());
+        }
+        out
+    }
+
+    /// The first required annotation (min ≥ 1) of `p`'s links, with its origin
+    /// (see [`TypeIndex::effective_annotations`]).
+    pub fn effective_required(&self, p: PropId) -> Option<(PropId, &EdgeAnnotation)> {
+        self.effective_annotations(p).into_iter().find(|(_, a)| a.min >= 1)
     }
 
     /// True when `p` has a `symmetric` axiom.
@@ -459,7 +566,7 @@ impl<'a> Scope<'a> {
 }
 
 /// `(min, max)` a cardinality allows; no modifier means `any`.
-fn bounds(card: Option<&Cardinality>) -> (usize, Option<usize>) {
+pub(crate) fn bounds(card: Option<&Cardinality>) -> (usize, Option<usize>) {
     match card {
         None | Some(Cardinality::Any { .. }) => (0, None),
         Some(Cardinality::One { .. }) => (1, Some(1)),

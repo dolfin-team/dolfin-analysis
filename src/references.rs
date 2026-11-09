@@ -22,7 +22,17 @@ use rowl::{
 /// A [`TypeRef::Named`] matches when either its `full()` or its `last()` part
 /// equals `target`.
 pub fn find_references_in_file(file: &OntologyFile, target: &str) -> Vec<Span> {
-    collect_file(file, Target { name: target, only: None })
+    collect_file(file, Target { name: target, only: None, owners: None, in_annotation: false })
+}
+
+/// Spans of annotation `annotation` used in the `[…]` brackets of edges of
+/// any property in `properties` (matched by last segment): facts, rule
+/// patterns, query patterns. Nothing else matches: not a `has` line, not a
+/// same-named field of a concept.
+// ponytail: link-concept reads (`a Loan / amount ?x`) are not bracket uses and
+// are not found; scoping them needs the subject's inferred type.
+pub fn find_annotation_references_in_file(file: &OntologyFile, properties: &[&str], annotation: &str) -> Vec<Span> {
+    collect_file(file, Target { name: annotation, only: None, owners: Some(properties), in_annotation: false })
 }
 
 /// [`find_references_in_file`] restricted to the uses that fit `kind`: a
@@ -40,7 +50,7 @@ pub fn find_references_in_file_of_kind(
         SymbolKind::Property => Some(Role::Property),
         _ => None,
     };
-    collect_file(file, Target { name: target, only })
+    collect_file(file, Target { name: target, only, owners: None, in_annotation: false })
 }
 
 /// What a name stands for at one use site.
@@ -57,6 +67,11 @@ struct Target<'a> {
     name: &'a str,
     /// `None` matches every role.
     only: Option<Role>,
+    /// `Some(props)`: annotation mode. `name` is an annotation and matches
+    /// only as a top-level name in the `[…]` of an edge on one of `props`.
+    owners: Option<&'a [&'a str]>,
+    /// Set by [`Target::bracket_of`] while testing those bracket names.
+    in_annotation: bool,
 }
 
 impl Target<'_> {
@@ -69,7 +84,25 @@ impl Target<'_> {
     }
 
     fn fits(self, role: Role) -> bool {
-        self.only.is_none_or(|r| r == role)
+        (self.owners.is_none() || self.in_annotation) && self.only.is_none_or(|r| r == role)
+    }
+
+    /// In annotation mode, the target that tests the top-level names of the
+    /// `[…]` on an edge of `property`, when it is one of the owners.
+    fn bracket_of(self, property: &rowl::ast::QualifiedName) -> Option<Self> {
+        let owners = self.owners?;
+        owners.iter().any(|o| name_matches(property, o)).then_some(Target { in_annotation: true, ..self })
+    }
+}
+
+/// The annotation names heading a pattern's `[…]` block (`[amount [?x > 1]]`).
+fn collect_bracket_names(cb: &ConstraintBlock, t: Target, out: &mut Vec<Span>) {
+    for c in &cb.constraints {
+        if let Constraint::PropertyValue { property, .. } | Constraint::PropertyConstraint { property, .. } = c {
+            if t.matches(property, Role::Property) {
+                out.extend(property.span);
+            }
+        }
     }
 }
 
@@ -88,6 +121,9 @@ fn collect_file(file: &OntologyFile, target: Target) -> Vec<Span> {
             Declaration::Property(p) => {
                 for t in p.domains().chain(p.ranges()) {
                     collect_type_ref(t, target, &mut out);
+                }
+                for has in &p.has {
+                    collect_has(has, target, &mut out);
                 }
                 for a in &p.axioms {
                     if let PropertyAxiom::Sub { property, .. } | PropertyAxiom::InverseOf { property, .. } = a {
@@ -151,6 +187,19 @@ fn collect_fact_assertion(assertion: &FactAssertion, target: Target, out: &mut V
             for v in values {
                 collect_fact_value(v, target, out);
             }
+            if let Some(t) = target.bracket_of(property) {
+                for v in values {
+                    if let FactValue::Annotated { annotations, .. } = v {
+                        for a in annotations {
+                            if let FactAssertion::Property { property: name, .. } = a
+                                && t.matches(name, Role::Property)
+                            {
+                                out.extend(name.span);
+                            }
+                        }
+                    }
+                }
+            }
         }
         FactAssertion::Inverse { property, value, .. } => {
             if target.matches(property, Role::Property)
@@ -186,6 +235,12 @@ fn collect_fact_value(value: &FactValue, target: Target, out: &mut Vec<Span>) {
         }
         FactValue::Block { assertions, .. } => {
             for a in assertions {
+                collect_fact_assertion(a, target, out);
+            }
+        }
+        FactValue::Annotated { target: edge, annotations, .. } => {
+            collect_fact_value(edge, target, out);
+            for a in annotations {
                 collect_fact_assertion(a, target, out);
             }
         }
@@ -597,12 +652,19 @@ fn collect_pattern(p: &Pattern, target: Target, out: &mut Vec<Span>) {
                 collect_constraint_block(cb, target, out);
             }
         }
-        Pattern::Triple { property, object, .. } => {
+        Pattern::Triple { property, object, .. } | Pattern::AnnotatedTriple { property, object, .. } => {
             if target.matches(property, Role::Property)
                 && let Some(s) = property.span {
                     out.push(s);
                 }
             collect_object(object, target, out);
+            // Annotation names are the namespace-wide `has q` properties.
+            if let Some(b) = p.annotations() {
+                collect_constraint_block(b, target, out);
+                if let Some(t) = target.bracket_of(property) {
+                    collect_bracket_names(b, t, out);
+                }
+            }
         }
         Pattern::QueryCall { name, args: _, .. } => {
             if target.matches(name, Role::Other)
@@ -726,9 +788,16 @@ fn collect_property_pattern(pp: &PropertyPattern, target: Target, out: &mut Vec<
     };
     match pp {
         PropertyPattern::Value { property, object, .. }
+        | PropertyPattern::AnnotatedValue { property, object, .. }
         | PropertyPattern::Optional { property, object, .. } => {
             push_property(property, out);
             collect_object(object, target, out);
+            if let Some(b) = pp.annotations() {
+                collect_constraint_block(b, target, out);
+                if let Some(t) = target.bracket_of(property) {
+                    collect_bracket_names(b, t, out);
+                }
+            }
         }
         PropertyPattern::Constrained { property, block, .. }
         | PropertyPattern::InverseNested { property, block, .. } => {

@@ -153,6 +153,13 @@ impl<'a> Builder<'a> {
                     let v = self.object(object);
                     self.prop(n, property, v);
                 }
+                // The bracket's node is the link: typed by its annotations,
+                // never joined to the edge's ends.
+                PropertyPattern::AnnotatedValue { property, object, annotations, .. } => {
+                    let v = self.object(object);
+                    self.prop(n, property, v);
+                    self.block(annotations);
+                }
                 PropertyPattern::Constrained { property, block, .. } => {
                     let m = self.block(block);
                     self.prop(n, property, AssertedValue::Node(m));
@@ -192,6 +199,10 @@ impl<'a> Builder<'a> {
     fn pattern(&mut self, p: &Pattern) {
         match p {
             Pattern::Triple { subject, property, object, .. } => self.triple(subject, property, object),
+            Pattern::AnnotatedTriple { subject, property, object, annotations, .. } => {
+                self.triple(subject, property, object);
+                self.block(annotations);
+            }
             Pattern::Type { subject, type_ref, .. } => {
                 let s = self.subject(subject);
                 let classes = self.scope.classes(&self.idx.classes, type_ref);

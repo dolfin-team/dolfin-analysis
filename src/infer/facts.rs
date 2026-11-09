@@ -105,8 +105,11 @@ impl FactGraph {
                     let props = scope.resolve(&idx.props, property);
                     // A list's members are each checked against the element type.
                     for v in values.iter().flat_map(FactValue::members) {
-                        let v = self.value(idx, scope, v);
-                        self.graph.assert_prop(idx, n, &props, v);
+                        let asserted = self.value(idx, scope, v.edge_target());
+                        self.graph.assert_prop(idx, n, &props, asserted);
+                        if let FactValue::Annotated { annotations, span, .. } = v {
+                            self.link(idx, scope, &props, annotations, *span);
+                        }
                     }
                 }
                 // `is employer of acme` = `acme employer <this>`.
@@ -118,6 +121,18 @@ impl FactGraph {
                 }
             }
         }
+    }
+
+    /// The link node of an annotated edge, keyed by its span like a block so
+    /// `block_node` finds it, typed `via Name`, holding the annotations.
+    fn link(&mut self, idx: &TypeIndex, scope: &Scope, props: &[PropId], annotations: &[FactAssertion], span: Option<Span>) {
+        let m = self.graph.add_node();
+        if let Some(s) = span {
+            self.blocks.insert((scope.ns.to_owned(), s.start.offset), m);
+        }
+        let via: Vec<_> = props.iter().filter_map(|&p| idx.reified(p)?.via).collect();
+        self.graph.assert_type(idx, m, &via);
+        self.replay(idx, scope, m, annotations);
     }
 
     fn value(&mut self, idx: &TypeIndex, scope: &Scope, v: &FactValue) -> AssertedValue {
@@ -142,6 +157,9 @@ impl FactGraph {
             }
             // Only reached for a nested list (S032): replay walks `members()`.
             FactValue::List { .. } => AssertedValue::Literal(None),
+            // An annotated edge off a direct fact line (rejected by validate):
+            // its target only.
+            FactValue::Annotated { target, .. } => self.value(idx, scope, target),
         }
     }
 
