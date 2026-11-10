@@ -9,7 +9,8 @@
 //! - **S006** Unbound variable in a rule `then` block (not bound by `match`)
 //! - **S008** Dimension mismatch: error on a fact value, warning on a query
 //!   comparison (which can only match nothing)
-//! - **S009** Bare fact value that is not a fact, enum member or concept
+//! - **S009** Bare fact value that is not a fact, enum member or concept (of
+//!   the package, or one enum member of a direct import; several: ambiguous)
 //! - **S010** Fact missing a required field (`one`, `some`, `exactly n`, `at least n`)
 //! - **S030** `symmetric` / `transitive` axiom while the `reasoning` line leaves OWL off
 //! - **S031** Rule that only restates a `symmetric` / `transitive` / `inverse of`
@@ -289,7 +290,7 @@ fn check_duplicates(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
         // templates are perfectly legal (spec §2 allows several templates; two
         // blocks are just the multi-file spelling of that).
         // Alias clashes are checked by alias resolution (imports P1), not here.
-        if matches!(decl, Declaration::Mapping(_) | Declaration::Export(_) | Declaration::Alias(_)) {
+        if !decl.defines_symbol() {
             continue;
         }
         let (name, span) = decl_name_span(decl);
@@ -824,11 +825,14 @@ fn check_fact_assertions(
                     attach_declare_fix(diags, unknown, fix);
                 }
                 check_list_shape(property, values, *span, file, types, diags);
+                // The range of a direct import's property picks the enum of a bare member.
+                let range = crate::resolve::imported_property_iri(property, file, index)
+                    .map_or(&[][..], |iri| rowl::package::imported_range(&iri, index.imported_ontologies()));
                 for v in values {
                     if !top_level {
                         nested_edge_error(v, diags);
                     }
-                    check_fact_value_ref(v, fact, known_ids, index, types, file, ctx, diags);
+                    check_fact_value_ref(v, range, fact, known_ids, index, types, file, ctx, diags);
                 }
             }
             FactAssertion::Inverse { property, value, .. } => {
@@ -842,7 +846,7 @@ fn check_fact_assertions(
                     diags.push(list_value_error(format!("`is {p} of` takes one fact, not a `list(...)`"), *span));
                 }
                 nested_edge_error(value, diags);
-                check_fact_value_ref(value, fact, known_ids, index, types, file, ctx, diags);
+                check_fact_value_ref(value, &[], fact, known_ids, index, types, file, ctx, diags);
             }
             FactAssertion::TypeHint { .. } => {}
         }
@@ -876,6 +880,7 @@ fn attach_declare_fix(diags: &mut Vec<Diagnostic>, unknown: Option<usize>, fix: 
 #[allow(clippy::too_many_arguments)]
 fn check_fact_value_ref(
     value: &FactValue,
+    range: &[String],
     fact: &rowl::ast::FactDef,
     known_ids: &HashSet<&str>,
     index: &SymbolIndex,
@@ -914,24 +919,27 @@ fn check_fact_value_ref(
         FactValue::List { items, .. } => {
             for i in items {
                 nested_edge_error(i, diags);
-                check_fact_value_ref(i, fact, known_ids, index, types, file, ctx, diags);
+                check_fact_value_ref(i, range, fact, known_ids, index, types, file, ctx, diags);
             }
         }
         // Annotation names are checked by `check_edge_annotations` (no S004
         // on top of its error); their values like any value.
         FactValue::Annotated { target, annotations, .. } => {
-            check_fact_value_ref(target, fact, known_ids, index, types, file, ctx, diags);
+            check_fact_value_ref(target, range, fact, known_ids, index, types, file, ctx, diags);
             for v in annotations.iter().flat_map(|a| match a {
                 FactAssertion::Property { values, .. } => values.as_slice(),
                 FactAssertion::Inverse { value, .. } => std::slice::from_ref(value),
                 FactAssertion::TypeHint { .. } => &[],
             }) {
                 nested_edge_error(v, diags);
-                check_fact_value_ref(v, fact, known_ids, index, types, file, ctx, diags);
+                check_fact_value_ref(v, &[], fact, known_ids, index, types, file, ctx, diags);
             }
         }
         // A bare name is a fact, an enum member or a concept, from any file of
-        // the package. ponytail: qualified names (`a.b.x`) are not checked yet.
+        // the package, else the one enum member of that name of the direct
+        // imports (`range` picks the enum first; clarification.md, "Enum
+        // members of direct imports"). ponytail: qualified names (`a.b.x`)
+        // are not checked yet.
         FactValue::Named { name, span } if name.parts.len() == 1 => {
             let known = index.get(&name.last()).is_some_and(|s| {
                 matches!(
@@ -939,23 +947,35 @@ fn check_fact_value_ref(
                     SymbolKind::FactInstance | SymbolKind::Individual { .. } | SymbolKind::Concept
                 )
             });
-            if !known {
-                diags.push(
-                    DiagnosticBuilder::error(
-                        DiagnosticCode::UNRESOLVED_REFERENCE,
-                        format!(
-                            "`{}` in {} is not a fact, enum member or concept of this package",
-                            name.last(),
-                            ctx
-                        ),
-                    )
+            if known {
+                return;
+            }
+            let short = name.last();
+            let message = match rowl::package::imported_variants(&short, range, index.imported_ontologies())[..] {
+                [_] => return,
+                [] => format!("`{short}` in {ctx} is not a fact, enum member or concept of this package"),
+                ref several => format!(
+                    "ambiguous enum member `{short}` in {ctx}: declared by several imports; write it qualified, \
+                     through the prefix of one import: {}",
+                    import_choices(several)
+                ),
+            };
+            diags.push(
+                DiagnosticBuilder::error(DiagnosticCode::UNRESOLVED_REFERENCE, message)
                     .span_opt(span.map(Into::into))
                     .build(),
-                );
-            }
+            );
         }
         _ => {}
     }
+}
+
+/// The candidates of an ambiguous imported name, for a diagnostic: each
+/// "`{iri}` ({import iri})", sorted, joined with ", ".
+fn import_choices(several: &[(&rowl::ImportedOntology, &str)]) -> String {
+    let mut from: Vec<String> = several.iter().map(|(imp, iri)| format!("`{iri}` ({})", imp.iri)).collect();
+    from.sort();
+    from.join(", ")
 }
 
 /// S032: one assertion's values against its field's collection (spec:
@@ -2056,14 +2076,12 @@ pub(crate) fn check_property_qname(
         match index.imported_property_candidates(&name)[..] {
             [] | [_] => {}
             ref several => {
-                let mut from: Vec<String> = several.iter().map(|(imp, iri)| format!("`{iri}` ({})", imp.iri)).collect();
-                from.sort();
                 diags.push(
                     DiagnosticBuilder::error(
                         DiagnosticCode::UNKNOWN_PROPERTY,
                         format!("ambiguous property `{name}` in {ctx}: defined by several imports"),
                     )
-                    .help(format!("write it with the prefix of one import: {}", from.join(", ")))
+                    .help(format!("write it with the prefix of one import: {}", import_choices(several)))
                     .span_opt(property.span.map(Into::into))
                     .build(),
                 );

@@ -379,19 +379,8 @@ pub(crate) fn imported_property_iri(
 /// A bare name no project file defines, defined by exactly one direct import:
 /// that import's IRI for it. `property` picks properties or other terms.
 fn bare_import_iri(written: &QualifiedName, index: &SymbolIndex, property: bool) -> Option<String> {
-    let local = written.last();
-    if written.is_prefixed || written.parts.len() != 1 || index.get(&local).is_some() {
-        return None;
-    }
-    let candidates = if property {
-        index.imported_property_candidates(&local)
-    } else {
-        index.imported_type_candidates(&local)
-    };
-    match candidates[..] {
-        [(_, iri)] => Some(iri.to_owned()),
-        _ => None,
-    }
+    rowl::package::bare_imported_iri(written, index.imported_ontologies(), property, |s| index.get(s).is_some())
+        .map(str::to_owned)
 }
 
 /// The direct import whose namespace `name` points into, and the full IRI it

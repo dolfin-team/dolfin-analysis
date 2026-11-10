@@ -17,6 +17,7 @@
 //! [`TypeIndex::classes_named`] lists every candidate for a bare `Foo`, which
 //! is what inference later chooses between.
 
+use rowl::package::namespace_key;
 use std::collections::{HashMap, HashSet};
 
 pub mod node;
@@ -491,12 +492,13 @@ impl TypeIndex {
 /// How one file sees class names.
 struct Scope<'a> {
     ns: &'a str,
-    prefixes: HashMap<&'a str, &'a QualifiedName>,
+    /// Keyed by [`rowl::ast::PrefixDecl::key`].
+    prefixes: HashMap<String, &'a QualifiedName>,
 }
 
 impl<'a> Scope<'a> {
     fn new(ns: &'a str, file: &'a OntologyFile) -> Self {
-        Scope { ns, prefixes: file.prefixes.iter().map(|p| (p.alias.as_str(), &p.path)).collect() }
+        Scope { ns, prefixes: file.prefixes.iter().map(|p| (p.key(), &p.path)).collect() }
     }
 
     /// Every class a reference may denote. More than one = ambiguous, none =
@@ -547,8 +549,12 @@ impl<'a> Scope<'a> {
                 return vec![id];
             }
         }
-        if let Some(prefix) = parts.first().and_then(|p| self.prefixes.get(p.as_str())) {
+        if let Some(prefix) = parts.first().and_then(|p| self.prefixes.get(&namespace_key(p))) {
             parts.splice(0..1, prefix.parts.iter().cloned());
+        }
+        // Namespace segments are lookup keys; the last (the class) stays as written.
+        if let Some((_, ns)) = parts.split_last_mut() {
+            ns.iter_mut().for_each(|p| *p = namespace_key(p));
         }
         let key = parts.join(".");
         let suffix = format!(".{key}");

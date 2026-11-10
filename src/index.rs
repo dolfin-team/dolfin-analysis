@@ -175,6 +175,7 @@ impl FileSymbols {
                     .filter(|d| matches!(d, Declaration::Concept(_) | Declaration::Property(_)))
                     .cloned()
                     .collect(),
+                namespace_header: file.namespace_header.clone(),
                 iri_name: None,
                 prefixes: file.prefixes.clone(),
                 locale: None,
@@ -440,10 +441,10 @@ impl SymbolIndex {
         self.remove_file(path);
         let mut fs = FileSymbols::from_ontology(file, Some(path));
 
-        // Derive the file stem (e.g. "there" from "/path/to/there.dlf" or
-        // "file:///path/to/there.dlf") and add `<stem>.<Name>` aliases so
-        // qualified cross-file references resolve.
-        if let Some(stem) = file_stem(path) {
+        // The last segment of the file's `namespace` header, else its file
+        // stem ("there" from "/path/to/there.dlf" or "file:///path/to/there.dlf"):
+        // add `<stem>.<Name>` aliases so qualified cross-file references resolve.
+        if let Some(stem) = file_namespace_stem(path, file) {
             let qualified: Vec<Symbol> = fs
                 .symbols
                 .values()
@@ -542,29 +543,13 @@ impl SymbolIndex {
     /// The direct imports defining a property whose local name (after the
     /// last `#` or `/`) is `local`, with that property's IRI. Non-transitive.
     pub fn imported_property_candidates(&self, local: &str) -> Vec<(&ImportedOntology, &str)> {
-        self.imported_matching(local, |imp| Box::new(imp.properties.iter()))
+        rowl::package::imported_named(local, &self.imported, true)
     }
 
     /// The direct imports defining a non-property term (concept, enum,
     /// fact...) whose local name is `local`, with its IRI. Non-transitive.
     pub fn imported_type_candidates(&self, local: &str) -> Vec<(&ImportedOntology, &str)> {
-        self.imported_matching(local, |imp| {
-            Box::new(imp.defined.iter().filter(|iri| !imp.properties.contains(*iri)))
-        })
-    }
-
-    /// Shared body of the `imported_*_candidates`: `pick` chooses which of an
-    /// import's IRIs are in play.
-    fn imported_matching<'a>(
-        &'a self,
-        local: &str,
-        pick: impl Fn(&'a ImportedOntology) -> Box<dyn Iterator<Item = &'a String> + 'a>,
-    ) -> Vec<(&'a ImportedOntology, &'a str)> {
-        self.imported
-            .iter()
-            .flat_map(|imp| pick(imp).map(move |iri| (imp, iri.as_str())))
-            .filter(|(_, iri)| iri_local_name(iri) == local)
-            .collect()
+        rowl::package::imported_named(local, &self.imported, false)
     }
 
     /// The direct imports set by [`set_imports`](Self::set_imports).
@@ -632,7 +617,7 @@ impl SymbolIndex {
     }
 
     /// Type-inference view (hierarchy, inherited cardinalities) of every
-    /// indexed file, each under its file stem as namespace.
+    /// indexed file, each under its declared namespace, else its file stem.
     /// ponytail: rebuilt per call, O(package schema); cache it next to
     /// `global` if it shows up in profiles.
     pub fn type_index(&self) -> TypeIndex {
@@ -640,8 +625,14 @@ impl SymbolIndex {
             .by_file
             .iter()
             .filter_map(|(path, fs)| {
-                let parts = file_stem(path).into_iter().collect();
-                Some((QualifiedName::new(parts, None), fs.schema.as_deref()?))
+                let schema = fs.schema.as_deref()?;
+                // Deliberate asymmetry: a header gives all its parts, a path
+                // file keeps today's single-segment stem.
+                let parts = match &schema.namespace_header {
+                    Some(h) => h.parts.clone(),
+                    None => file_stem(path).into_iter().collect(),
+                };
+                Some((QualifiedName::new(parts, None), schema))
             })
             .collect();
         TypeIndex::build(files.iter().map(|(ns, f)| (ns, *f)))
@@ -699,16 +690,11 @@ impl SymbolIndex {
             .values()
             .filter(|s| s.kind == SymbolKind::Property)
             .map(|s| s.name.as_str())
-            .chain(self.imported.iter().flat_map(|imp| imp.properties.iter().map(|i| iri_local_name(i))))
+            .chain(self.imported.iter().flat_map(|imp| imp.properties.iter().map(|i| rowl::package::iri_local_name(i))))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect()
     }
-}
-
-/// The part of `iri` after its last `#` or `/`.
-fn iri_local_name(iri: &str) -> &str {
-    iri.rsplit(['#', '/']).next().unwrap_or(iri)
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -716,19 +702,42 @@ fn iri_local_name(iri: &str) -> &str {
 /// Extract the file stem from a path or `file://` URI.
 ///
 /// `"/path/to/there.dlf"` → `Some("there")`
-/// `"file:///path/to/there.dlf"` → `Some("there")`
+/// `"file:///path/to/my-file.dlf"` → `Some("my_file")` (its namespace part)
 pub fn file_stem(path: &str) -> Option<String> {
     let stripped = path.strip_prefix("file://").unwrap_or(path);
     std::path::Path::new(stripped)
         .file_stem()
         .and_then(|s| s.to_str())
-        .map(|s| s.to_lowercase())
+        .map(rowl::package::namespace_part_lossy)
+}
+
+/// Namespace parts of a file: its `namespace` header, else its path
+/// (`models/my-file.dlf` → `models.my_file`, via rowl's lossy rule).
+/// `path` may be a `file://` URI or a plain path.
+pub fn file_namespace_parts(path: &str, file: &OntologyFile) -> Vec<String> {
+    match &file.namespace_header {
+        Some(h) => h.parts.clone(),
+        None => {
+            let stripped = path.strip_prefix("file://").unwrap_or(path);
+            rowl::package::dotted_namespace_lossy(stripped).split('.').filter(|s| !s.is_empty()).map(String::from).collect()
+        }
+    }
+}
+
+/// The namespace part `<stem>.<Name>` aliases use: the last segment of the
+/// file's `namespace` header (`namespace hr.people` → `people`, like
+/// `models/people.dlf`), else its path stem ([`file_stem`]).
+pub fn file_namespace_stem(path: &str, file: &OntologyFile) -> Option<String> {
+    match &file.namespace_header {
+        Some(h) => h.parts.last().cloned(),
+        None => file_stem(path),
+    }
 }
 
 /// Where each IRI `imp` defines is declared in its `.dlf` `files` (`(path,
 /// source)`, e.g. a release's frozen sources): `(iri, path, span)`. A term is
-/// looked up by its local name, in the file whose path namespace
-/// (`hr/person.dlf` → `hr.person`) ends the namespace of the IRI's stem, else
+/// looked up by its local name, in the file whose declared namespace, else
+/// path namespace (`hr/person.dlf` → `hr.person`), ends the namespace of the IRI's stem, else
 /// in any file. ponytail: an `@iri_name` term (local name ≠ Dolfin name) is not found.
 pub fn import_definitions(imp: &ImportedOntology, files: &[(String, String)]) -> Vec<(String, String, Span)> {
     let mut index = SymbolIndex::default();
@@ -736,9 +745,7 @@ pub fn import_definitions(imp: &ImportedOntology, files: &[(String, String)]) ->
     for (path, source) in files.iter().filter(|(p, _)| p.ends_with(".dlf") && p != "package.dlf") {
         if let Some(ast) = rowl::parser::parse_ontology(source).ontology {
             index.add_file(path, &ast);
-            let ns: Vec<String> =
-                path.trim_end_matches(".dlf").split('/').map(str::to_lowercase).collect();
-            paths.push((path.as_str(), ns));
+            paths.push((path.as_str(), file_namespace_parts(path, &ast)));
         }
     }
     let mut out = Vec::new();
@@ -795,5 +802,25 @@ mod import_definition_tests {
                 ("http://acme.com/hr/person#Employee".to_string(), "person.dlf".to_string(), 1),
             ]
         );
+    }
+
+    #[test]
+    fn finds_term_in_header_file() {
+        let imp = ImportedOntology {
+            iri: "http://acme.com/hr".into(),
+            namespaces: vec![(
+                QualifiedName::new(["com", "acme", "hr", "person"].map(String::from).into(), None),
+                "http://acme.com/hr/person#".to_string(),
+            )],
+            defined: ["http://acme.com/hr/person#Employee".to_string()].into(),
+            ..Default::default()
+        };
+        let files = [
+            ("package.dlf".to_string(), "package com.acme.hr\n".to_string()),
+            ("org.dlf".to_string(), "concept Employee\n".to_string()),
+            ("odd/x y.dlf".to_string(), "namespace hr.person\nconcept Employee\n".to_string()),
+        ];
+        let got: Vec<_> = import_definitions(&imp, &files).into_iter().map(|(iri, f, _)| (iri, f)).collect();
+        assert_eq!(got, [("http://acme.com/hr/person#Employee".to_string(), "odd/x y.dlf".to_string())]);
     }
 }

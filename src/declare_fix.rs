@@ -96,11 +96,7 @@ pub(crate) fn declare_property_fix(
     };
     // First resolvable type; one declare fix per diagnostic.
     let owner = owner_types.iter().find_map(|t| resolve_owner(t, file, index))?;
-    let written = if rowl::lexer::RESERVED_WORDS.contains(&name.as_str()) {
-        format!("`{name}`")
-    } else {
-        name.clone()
-    };
+    let written = rowl::lexer::escape_name(&name);
     let line = format!("has {written}: {ty}");
     let (span, text) = concept_field_insert(owner.def, &line, &field_indent(owner.schema))?;
     let edit = match owner.target {
