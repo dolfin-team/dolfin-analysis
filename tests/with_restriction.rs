@@ -96,3 +96,79 @@ property q: (with ^bfo.occupiesTemporalRegion: bfo.Process) -> bfo.Process
         .collect();
     assert!(d.is_empty(), "{d:?}");
 }
+
+/// S004 "not a concept" diagnostics.
+fn s004_concept(src: &str) -> Vec<dolfin_diagnostic::Diagnostic> {
+    analyze(parse(src))
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.code == DiagnosticCode::Semantic(4) && d.message.contains("not a concept"))
+        .collect()
+}
+
+const SPECIES_BIRD: &str = "concept Species:\n  one of:\n    Bird\n    Cat\nconcept Birdy\n\
+                            concept Animal:\n  has species: one Species\n";
+
+/// `with p: X`, X a member of p's range enum: the S004 error offers `= X`.
+#[test]
+fn individual_filler_suggests_value() {
+    let src = format!("{SPECIES_BIRD}concept B:\n  sub Animal\n  equivalent to Animal with species: Bird\n");
+    let d = s004_concept(&src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("`Bird` is an individual, not a concept"), "{}", d[0].message);
+    let fix = d[0].fix.as_ref().expect("fix");
+    assert!(fix.description.contains("`= Bird`"), "{fix:?}");
+    assert_eq!(fix.edits[0].replacement, "= ");
+    let span = fix.edits[0].span;
+    assert_eq!(span.start, span.end, "zero-width insert");
+    assert_eq!(&src[span.start.offset..][..4], "Bird");
+}
+
+#[test]
+fn only_filler_has_no_fix() {
+    let src = format!("{SPECIES_BIRD}concept B:\n  equivalent to Animal with species: only Bird\n");
+    let d = s004_concept(&src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].fix.is_none());
+}
+
+#[test]
+fn member_outside_range_has_no_fix() {
+    let src = "concept Other:\n  one of:\n    Bird\nconcept Species:\n  one of:\n    Cat\n\
+               concept Animal:\n  has species: one Species\n\
+               concept B:\n  equivalent to Animal with species: Bird\n";
+    let d = s004_concept(src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].fix.is_none(), "{d:?}");
+}
+
+#[test]
+fn member_in_two_enums_fix_independent_of_order() {
+    let other = "concept Other:\n  one of:\n    Bird\n";
+    let rest = "concept Species:\n  one of:\n    Bird\n    Cat\nconcept Animal:\n  has species: one Species\n\
+                concept B:\n  equivalent to Animal with species: Bird\n";
+    for src in [format!("{other}{rest}"), format!("{rest}{other}")] {
+        let d = s004_concept(&src);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].fix.is_some(), "{src}\n{d:?}");
+    }
+}
+
+#[test]
+fn fact_filler_suggests_value() {
+    let src = "concept Animal:\n  has species: one Animal\nfact tweety a Animal\n\
+               concept B:\n  equivalent to Animal with species: tweety\n";
+    let d = s004_concept(src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].fix.is_some(), "{d:?}");
+}
+
+#[test]
+fn inverse_filler_uses_domain_enum() {
+    let src = "concept Keeper:\n  one of:\n    Zoo\n    Farm\nconcept Animal\n\
+               property keeps: Keeper -> Animal\n\
+               concept K:\n  equivalent to Animal with ^keeps: Farm\n";
+    let d = s004_concept(src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].fix.as_ref().expect("fix").description.contains("`= Farm`"), "{d:?}");
+}

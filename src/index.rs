@@ -17,6 +17,25 @@ use rowl::comment::{Comment, CommentMap};
 
 use crate::infer::TypeIndex;
 
+/// Extra hover / detail lines for a concept with `equivalent to` (911): what
+/// it is defined as, whether a rule infers its instances, its parents. Empty
+/// without `equivalent to`, so every other hover / detail is unchanged.
+pub fn defined_concept_lines(c: &ConceptDef) -> Vec<String> {
+    if c.equivalent_to.is_empty() {
+        return vec![];
+    }
+    let mut out: Vec<String> = c.equivalent_to.iter().map(|e| format!("defined as {e}")).collect();
+    out.push(match c.equivalence_refusal() {
+        None => "instances inferred by rule".into(),
+        Some((why, _)) => format!("not turned into a rule: {why}"),
+    });
+    let parents: Vec<String> = c.all_parents().iter().map(|p| p.to_string()).collect();
+    if !parents.is_empty() {
+        out.push(format!("inherits from {}", parents.join(", ")));
+    }
+    out
+}
+
 // ── Symbol kind ──────────────────────────────────────────────────────────────
 
 /// What kind of entity a symbol represents.
@@ -262,12 +281,13 @@ impl FileSymbols {
     }
 
     fn insert_concept(&mut self, c: &ConceptDef, path: Option<&str>) {
-        let parents: Vec<String> = c.parents.iter().map(|p| p.to_string()).collect();
-        let detail = if parents.is_empty() {
+        let parents: Vec<String> = c.all_parents().iter().map(|p| p.to_string()).collect();
+        let head = if parents.is_empty() {
             format!("concept {}", c.name.get())
         } else {
             format!("concept {} sub {}", c.name.get(), parents.join(", "))
         };
+        let detail = std::iter::once(head).chain(defined_concept_lines(c)).collect::<Vec<_>>().join("\n");
         self.insert(Symbol {
             name: c.name.get().clone(),
             kind: SymbolKind::Concept,
@@ -621,21 +641,32 @@ impl SymbolIndex {
     /// ponytail: rebuilt per call, O(package schema); cache it next to
     /// `global` if it shows up in profiles.
     pub fn type_index(&self) -> TypeIndex {
-        let files: Vec<(QualifiedName, &OntologyFile)> = self
-            .by_file
-            .iter()
-            .filter_map(|(path, fs)| {
-                let schema = fs.schema.as_deref()?;
-                // Deliberate asymmetry: a header gives all its parts, a path
-                // file keeps today's single-segment stem.
-                let parts = match &schema.namespace_header {
-                    Some(h) => h.parts.clone(),
-                    None => file_stem(path).into_iter().collect(),
-                };
-                Some((QualifiedName::new(parts, None), schema))
-            })
-            .collect();
+        let files: Vec<(QualifiedName, &OntologyFile)> = self.schemas().collect();
         TypeIndex::build(files.iter().map(|(ns, f)| (ns, *f)))
+    }
+
+    /// Every indexed file's schema, under its declared namespace, else its
+    /// file stem (the namespaces [`type_index`](Self::type_index) uses).
+    fn schemas(&self) -> impl Iterator<Item = (QualifiedName, &OntologyFile)> {
+        self.by_file.iter().filter_map(|(path, fs)| {
+            let schema = fs.schema.as_deref()?;
+            // Deliberate asymmetry: a header gives all its parts, a path
+            // file keeps today's single-segment stem.
+            let parts = match &schema.namespace_header {
+                Some(h) => h.parts.clone(),
+                None => file_stem(path).into_iter().collect(),
+            };
+            Some((QualifiedName::new(parts, None), schema))
+        })
+    }
+
+    /// The concept of [`type_index`](Self::type_index) name `full_name`
+    /// (`ns.Concept`, or bare in the root namespace).
+    pub fn concept_ast(&self, full_name: &str) -> Option<&rowl::ConceptDef> {
+        let (ns, local) = full_name.rsplit_once('.').unwrap_or(("", full_name));
+        self.schemas()
+            .filter(|(q, _)| q.full() == ns)
+            .find_map(|(_, f)| f.concepts_as_ref().into_iter().find(|c| *c.name.get() == local))
     }
 
     /// The concepts and properties of the project file indexed under `path`

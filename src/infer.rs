@@ -109,6 +109,9 @@ pub struct TypeIndex {
     reified: HashMap<PropId, Reified>,
     /// `sub r` targets of each property, in declared order.
     supers: HashMap<PropId, Vec<PropId>>,
+    /// `with p: = X` values of each class's own `sub` / `equivalent to`
+    /// (forward p, last name segment): every instance has a `p` (OWL hasValue).
+    implied: HashMap<ClassId, HashSet<String>>,
 }
 
 /// What the checks need to know of a reified property (see `validate::check_reified_properties`).
@@ -164,7 +167,11 @@ impl TypeIndex {
                 match decl {
                     Declaration::Concept(c) => {
                         let id = idx.classes.intern(ns, c.name.get());
-                        for p in &c.parents {
+                        // `^p: = X` gives X a `p`, not the instance: left out.
+                        for v in c.implied_values().into_iter().filter(|v| !v.inverse) {
+                            idx.implied.entry(id).or_default().insert(v.property.last());
+                        }
+                        for p in c.all_parents() {
                             // ponytail: an ambiguous `sub Foo` is dropped, not
                             // guessed; surface it once disambiguation UX exists.
                             if let [parent] = scope.classes(&idx.classes, p)[..] {
@@ -409,6 +416,14 @@ impl TypeIndex {
         &self.superclasses[c as usize]
     }
 
+    /// Whether every `c` has a value for `p` (last name): a `with p: = X` of
+    /// `c` or of an ancestor.
+    pub fn implied_value(&self, c: ClassId, p: &str) -> bool {
+        std::iter::once(c)
+            .chain(self.superclasses(c).iter().copied())
+            .any(|k| self.implied.get(&k).is_some_and(|s| s.contains(p)))
+    }
+
     /// Strict, transitive descendants.
     pub fn subclasses(&self, c: ClassId) -> &HashSet<ClassId> {
         &self.subclasses[c as usize]
@@ -431,6 +446,38 @@ impl TypeIndex {
     /// Every value type `p` was declared with, across all declarations.
     pub fn range(&self, p: PropId) -> &[ValueType] {
         &self.range[p as usize]
+    }
+
+    /// Classes `p` takes values in: the `Class` entries of its range, or for
+    /// an inverse use (`with ^p`) the classes declaring it (its domain).
+    pub fn value_classes(&self, p: PropId, inverse: bool) -> Vec<ClassId> {
+        if inverse {
+            return self.domain(p).to_vec();
+        }
+        self.range(p)
+            .iter()
+            .filter_map(|t| match t {
+                ValueType::Class(c) => Some(*c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// First value-side class of `p` ([`Self::value_classes`]) whose `one of`
+    /// declares `member`. `concept` maps a full class name to its definition
+    /// (each caller has its own AST source).
+    pub fn value_owner<'a>(
+        &self,
+        p: PropId,
+        inverse: bool,
+        member: &str,
+        concept: impl Fn(&str) -> Option<&'a rowl::ConceptDef>,
+    ) -> Option<ClassId> {
+        self.value_classes(p, inverse).into_iter().find(|c| {
+            concept(self.class_name(*c))
+                .and_then(|d| d.one_of.as_ref())
+                .is_some_and(|vs| vs.iter().any(|v| v.name == member))
+        })
     }
 
     /// The field's `set of` / `list of` collection, if any.
@@ -629,6 +676,39 @@ mod tests {
             })
             .collect();
         TypeIndex::build(parsed.iter().map(|(ns, f)| (ns, f)))
+    }
+
+    #[test]
+    fn value_owner_inverse_and_forward() {
+        let src = "\
+concept Species:
+  one of:
+    Bird
+    Cat
+
+concept Other:
+  one of:
+    Bird
+    Fish
+
+concept Keeper:
+  one of:
+    Farm
+
+concept Animal:
+  has species: one Species
+
+property keeps: Keeper -> Animal
+";
+        let file = parse_ontology(src).ontology.expect("parse failed");
+        let idx = build(&[("", src)]);
+        let concept = |full: &str| file.concepts_as_ref().into_iter().find(|c| *c.name.get() == full);
+        let prop = |n: &str| idx.props_named(n)[0];
+        let owner = |p: &str, inv: bool, m: &str| idx.value_owner(prop(p), inv, m, concept).map(|c| idx.class_name(c).to_owned());
+        assert_eq!(owner("species", false, "Bird").as_deref(), Some("Species"));
+        assert_eq!(owner("species", false, "Fish"), None);
+        assert_eq!(owner("keeps", true, "Farm").as_deref(), Some("Keeper"));
+        assert_eq!(owner("keeps", false, "Farm"), None);
     }
 
     const FIXTURE: &str = "\

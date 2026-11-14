@@ -23,6 +23,11 @@
 //! - **S038** Annotated fact edge `p x [q v]`, or pattern bracket `?s p ?o [q ?v]` in a
 //!   query / rule `match:`, that does not fit reified property `p`
 //! - **S039** `symmetric` reified property whose domain and range differ (warning)
+//! - **S041** (Agrafe, splash-web `validation::EQUIV_DIAG_CODE`) asserted `C` fails a part of its `equivalent to`
+//! - **S042** `equivalent to` that gets no generated rule or validation (warning)
+//! - **S043** (info, in `types.rs`) `with p: OP v` left out of the OWL output: a quantity value or `!=`
+//! - **S044** (info) property `equivalent to <path>` other than `q` / `^q`: only path ⇒ p is
+//!   inferred (plus a no-self-loop note for a top-level `q*` without a self-loop domain)
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -52,6 +57,8 @@ pub fn validate(
     check_unresolved(file, resolved, &mut diags);
     check_duplicates(file, &mut diags);
     check_circular(file, &mut diags);
+    check_equivalence(file, &mut diags);
+    check_property_equivalence(file, &mut diags);
     // Quantities resolve against every `unitdef` in the indexed package.
     let (units, _) = crate::units::build_registry_from_units(index.units());
     validate_facts(file, index, &mut diags);
@@ -122,38 +129,56 @@ fn check_dimension_value(
     units: &UnitRegistry,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let FactValue::Literal { value: lit, span } = value else {
-        return;
-    };
-    let expected_label = dimension_label(expected);
+    if let FactValue::Literal { value: lit, span } = value {
+        diags.extend(dimension_mismatch(lit, *span, property_name, expected, units));
+    }
+}
+
+/// The dimensions of quantity `lit` when they do not fit `expected`; `None`
+/// when they do, for a malformed quantity (already S007, INVALID_QUANTITY:
+/// no second diagnostic on the same literal) and for a non-quantity.
+pub(crate) fn quantity_mismatch(
+    lit: &Literal,
+    expected: &dolfin_units::Dimensions,
+    units: &UnitRegistry,
+) -> Option<dolfin_units::Dimensions> {
+    let Some(Ok(q)) = lit.resolve_quantity_with(units) else { return None };
+    (!q.dimensions.is_compatible_with(expected)).then_some(q.dimensions)
+}
+
+/// **S008** (error): literal `lit`, given for `property_name` whose values are
+/// `expected` quantities, is a quantity of another dimension, a bare number
+/// or a duration where time is not expected.
+pub(crate) fn dimension_mismatch(
+    lit: &Literal,
+    span: Option<rowl::error::Span>,
+    property_name: &str,
+    expected: &dolfin_units::Dimensions,
+    units: &UnitRegistry,
+) -> Option<Diagnostic> {
     let found = match lit {
-        Literal::Quantity { .. } => {
-            // A malformed quantity is already reported as S007 (INVALID_QUANTITY);
-            // don't pile on a second diagnostic for the same literal.
-            let Some(Ok(q)) = lit.resolve_quantity_with(units) else { return };
-            if q.dimensions.is_compatible_with(expected) {
-                return;
-            }
-            dimension_label(&q.dimensions)
-        }
+        Literal::Quantity { .. } => dimension_label(&quantity_mismatch(lit, expected, units)?),
         Literal::Int { .. } | Literal::Float { .. } => "a bare number".to_string(),
         // `duration(...)` is a T¹ quantity: fine wherever time is expected.
         Literal::Temporal { kind: rowl::TemporalKind::Duration, .. } => {
             if dolfin_units::builtin_dimension_type("duration").as_ref() == Some(expected) {
-                return;
+                return None;
             }
             "a duration".to_string()
         }
-        _ => return,
+        _ => return None,
     };
-    diags.push(
+    Some(
         DiagnosticBuilder::error(
             DiagnosticCode::DIMENSION_MISMATCH,
-            format!("dimension mismatch: `{property_name}` expects a {expected_label} quantity, found {found}"),
+            format!(
+                "dimension mismatch: `{property_name}` expects a {} quantity, found {found}",
+                dimension_label(expected)
+            ),
         )
         .span_opt(span.map(Into::into))
         .build(),
-    );
+    )
 }
 
 /// `Mass` for a well-known dimension, else the canonical string (`L1.M1.T-2`).
@@ -309,6 +334,53 @@ fn check_duplicates(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
     }
 }
 
+/// **S042**: an `equivalent to` the rule / S041 shape generation refuses
+/// ([`rowl::ConceptDef::equivalence_refusal`]), on the refused construct.
+fn check_equivalence(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
+    use rowl::ast::Refusal;
+    for c in file.concepts_as_ref() {
+        let Some((refusal, span)) = c.equivalence_refusal() else { continue };
+        let message = if refusal == Refusal::Several {
+            "only a single `equivalent to` is turned into a rule: this one gets no rule or validation (the OWL is unchanged)".to_string()
+        } else {
+            format!("{refusal} in `equivalent to`: no rule or validation is generated (the OWL is unchanged)")
+        };
+        diags.push(
+            DiagnosticBuilder::warning(DiagnosticCode::EQUIVALENT_NOT_OPERATIONAL, message)
+                .span_opt(Some(span.into()))
+                .build(),
+        );
+    }
+}
+
+/// **S044**: a property's `equivalent to <path>` other than `q` / `^q` is
+/// one-way in the live store (retox): only path ⇒ p.
+fn check_property_equivalence(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
+    use rowl::ast::{PropertyAxiom, PropertyPath};
+    for p in file.properties_as_ref() {
+        for a in &p.axioms {
+            let PropertyAxiom::EquivalentTo { path, span } = a else { continue };
+            match path {
+                PropertyPath::Name { .. } => continue,
+                PropertyPath::Inverse { inner, .. } if matches!(**inner, PropertyPath::Name { .. }) => continue,
+                _ => {}
+            }
+            let name = p.name.get();
+            let shown = path.render(&QualifiedName::render);
+            let mut b = DiagnosticBuilder::info(
+                DiagnosticCode::EQUIVALENT_PATH_ONE_WAY,
+                format!("a `{name}` fact does not imply `{shown}`; only `{shown}` implies `{name}`"),
+            )
+            .span_opt(span.map(Into::into));
+            let nullable = matches!(path, PropertyPath::ZeroOrMore { .. } | PropertyPath::ZeroOrOne { .. });
+            if nullable && p.self_loop_domains().0.is_empty() {
+                b = b.help(format!("no self-loop is inferred: `{name}` has no domain to loop on"));
+            }
+            diags.push(b.build());
+        }
+    }
+}
+
 fn check_circular(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
     let mut parents: HashMap<&str, Vec<String>> = HashMap::new();
     for decl in &file.declarations {
@@ -453,7 +525,8 @@ fn prop_last(types: &crate::infer::TypeIndex, p: crate::infer::PropId) -> &str {
 /// - an `is p of F` line in another fact;
 /// - `q F` in any fact, or `is q of x` in `F`, where `q` is `inverse of` `p`
 ///   (or `p` of `q`): inverses are always inferred;
-/// - `p F` in another fact when `p` is `symmetric` and OWL reasoning runs.
+/// - `p F` in another fact when `p` is `symmetric` and OWL reasoning runs;
+/// - a `with p: = X` of `F`'s concept or of an ancestor (inferred, OWL hasValue).
 ///
 /// A field some rule asserts in its `then:` (itself or an inverse) is never
 /// reported: whether the rule fires is not known statically.
@@ -490,6 +563,7 @@ fn check_required_fields(
             let name = prop_last(types, p);
             let mut inverses = types.inverses(p).map(|q| prop_last(types, q));
             let is_set = set.contains(name)
+                || types.implied_value(class, name)
                 || entailed.rule_heads.contains(name)
                 || inverses.any(|q| points_at_f(q) || entailed.rule_heads.contains(q))
                 || (entailed.owl && types.is_symmetric(p) && points_at_f(name));
@@ -1613,14 +1687,7 @@ fn check_comparison_dimensions(
         match constraint {
             Constraint::Comparison { value: Expr::Literal { value: lit, .. }, span, .. } => {
                 let (Some(expected), Some(property)) = (expected, property) else { continue };
-                if !matches!(lit, Literal::Quantity { .. }) {
-                    continue;
-                }
-                // Malformed quantities are already S007.
-                let Some(Ok(q)) = lit.resolve_quantity_with(units) else { continue };
-                if q.dimensions.is_compatible_with(expected) {
-                    continue;
-                }
+                let Some(found) = quantity_mismatch(lit, expected, units) else { continue };
                 diags.push(
                     DiagnosticBuilder::warning(
                         DiagnosticCode::DIMENSION_MISMATCH,
@@ -1628,7 +1695,7 @@ fn check_comparison_dimensions(
                             "dimension mismatch: `{}` is a {} but is compared with a {} quantity, this query matches nothing",
                             property.last(),
                             dimension_label(expected),
-                            dimension_label(&q.dimensions),
+                            dimension_label(&found),
                         ),
                     )
                     .span_opt(span.map(Into::into))
@@ -2923,6 +2990,17 @@ concept Booking:
         let diags = s010(src, CLINIC);
         assert_eq!(messages(&diags).len(), 2, "{diags:?}");
         assert!(diags[0].message.contains("`notes`") && diags[1].message.contains("`vets`"));
+    }
+
+    #[test]
+    fn has_value_counts_as_set_s010() {
+        let types = "concept Genre:\n  one of:\n    SciFi\n    Drama\n\
+                     concept Movie:\n  has genre: one Genre\n\
+                     concept SciFiMovie:\n  sub Movie with genre: = SciFi\n\
+                     concept CultSciFi:\n  sub SciFiMovie\n\
+                     concept Def:\n  equivalent to Movie with genre: = SciFi\n";
+        let src = "fact sf a SciFiMovie\nfact cult a CultSciFi\nfact def a Def\nfact m a Movie\n";
+        assert_eq!(messages(&s010(src, types)), ["missing required field `genre` in fact `m` (type `Movie`)"]);
     }
 
     #[test]

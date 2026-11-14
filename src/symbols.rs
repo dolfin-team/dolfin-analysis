@@ -75,7 +75,7 @@ impl SymbolTable {
     }
 
     fn insert_concept(&mut self, c: &ConceptDef) {
-        let parents: Vec<String> = c.parents.iter().map(|p| p.to_string()).collect();
+        let parents: Vec<String> = c.all_parents().iter().map(|p| p.to_string()).collect();
         let detail = if parents.is_empty() {
             format!("concept {}", c.name)
         } else {
