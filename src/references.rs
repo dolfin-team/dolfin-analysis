@@ -38,8 +38,10 @@ pub fn find_annotation_references_in_file(file: &OntologyFile, properties: &[&st
 /// [`find_references_in_file`] restricted to the uses that fit `kind`: a
 /// concept counts only where the name stands as a type (parents, ranges, `a X`,
 /// fact types), a property only where it stands as a property (assertions,
-/// axioms, triple patterns). Without it a property and a concept sharing a
-/// name would list each other's uses. Other kinds match by name alone.
+/// axioms, triple patterns, and the top-level type of a `has` line unless a
+/// concept of that name is declared in the same file). Without it a property
+/// and a concept sharing a name would list each other's uses. Other kinds
+/// match by name alone.
 pub fn find_references_in_file_of_kind(
     file: &OntologyFile,
     target: &str,
@@ -108,6 +110,17 @@ fn collect_bracket_names(cb: &ConstraintBlock, t: Target, out: &mut Vec<Span>) {
 
 fn collect_file(file: &OntologyFile, target: Target) -> Vec<Span> {
     let mut out = Vec::new();
+    // A `has` line may name a property as its top-level type (viz `has_type_ids`).
+    // Only Property-kind queries need the extra branch: unfiltered ones already
+    // match it through Role::Type. A same-file concept of that name wins, as in
+    // viz `local_node_id`. The property need not be declared here: `requalify`
+    // runs on text with the declaration cut out.
+    // ponytail: name_matches is looser than viz local_node_id (foreign prefix /
+    // alias); collect_type_ref has the same looseness for concepts.
+    let has_names_property = target.only == Some(Role::Property) && {
+        let last = target.name.rsplit('.').next().unwrap_or(target.name);
+        !file.declarations.iter().any(|d| matches!(d, Declaration::Concept(c) if c.name.get() == last))
+    };
     for decl in &file.declarations {
         match decl {
             Declaration::Concept(c) => {
@@ -115,7 +128,7 @@ fn collect_file(file: &OntologyFile, target: Target) -> Vec<Span> {
                     collect_type_ref(parent, target, &mut out);
                 }
                 for has in &c.has_declarations {
-                    collect_has(has, target, &mut out);
+                    collect_has(has, target, has_names_property, &mut out);
                 }
             }
             Declaration::Property(p) => {
@@ -123,7 +136,7 @@ fn collect_file(file: &OntologyFile, target: Target) -> Vec<Span> {
                     collect_type_ref(t, target, &mut out);
                 }
                 for has in &p.has {
-                    collect_has(has, target, &mut out);
+                    collect_has(has, target, has_names_property, &mut out);
                 }
                 for a in &p.axioms {
                     if let PropertyAxiom::Sub { property, .. } | PropertyAxiom::InverseOf { property, .. } = a {
@@ -622,7 +635,12 @@ fn collect_type_ref(tr: &TypeRef, target: Target, out: &mut Vec<Span>) {
     }
 }
 
-fn collect_has(has: &HasDeclaration, target: Target, out: &mut Vec<Span>) {
+fn collect_has(has: &HasDeclaration, target: Target, names_property: bool, out: &mut Vec<Span>) {
+    if let (true, TypeRef::Named { name, span }) = (names_property, &has.type_ref) {
+        if target.matches(name, Role::Property) {
+            out.extend(*span);
+        }
+    }
     collect_type_ref(&has.type_ref, target, out);
 }
 
