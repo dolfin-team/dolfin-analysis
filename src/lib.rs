@@ -45,6 +45,7 @@ pub mod validate;
 
 pub use dolfin_diagnostic::{Diagnostic, DiagnosticCode, Severity};
 pub use index::{Symbol, SymbolIndex, SymbolKind};
+pub use validate::invalid_quantities;
 
 // ── Analysis result ───────────────────────────────────────────────────────────
 

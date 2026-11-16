@@ -36,7 +36,7 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern as FuzzyPatte
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use dolfin_units::UnitRegistry;
-use dolfin_diagnostic::{edit_distance, Diagnostic, DiagnosticBuilder, DiagnosticCode, FixSuggestion};
+use dolfin_diagnostic::{edit_distance, fuzzy_max_distance, Diagnostic, DiagnosticBuilder, DiagnosticCode, FixSuggestion};
 use rowl::{
     Constraint, ConstraintBlock, Declaration, Expr, FactAssertion, FactValue,
     Literal, Object, OntologyFile, Pattern, PropertyPattern, QualifiedName, QueryArg, QueryClause,
@@ -69,7 +69,8 @@ pub fn validate(
     validate_exports(file, index, &mut diags);
     validate_queries(file, index, &units, &mut diags);
     validate_rules(file, index, &units, &mut diags);
-    check_temporals(file, &units, &mut diags);
+    check_temporals(file, &mut diags);
+    diags.extend(quantity_diags_for(file, &units));
     check_dimensions(file, index, &units, &mut diags);
     diags
 }
@@ -195,8 +196,9 @@ fn dimension_label(dim: &dolfin_units::Dimensions) -> String {
 /// Catches malformed values, ambiguous numeric dates with no mask or locale,
 /// unknown timezones, and kind mismatches (e.g. `date(7d)`). Only fact values
 /// are walked today; temporal literals embedded in query/rule expressions are
-/// not yet validated here (they still resolve at render time).
-fn check_temporals(file: &OntologyFile, units: &UnitRegistry, diags: &mut Vec<Diagnostic>) {
+/// not yet validated here (they still resolve at render time). Quantity
+/// literals (S007) are checked everywhere by [`quantity_diags_for`].
+fn check_temporals(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
     // Build the context from @locale / @timezone; a malformed directive is
     // itself a diagnostic (on its own line) and is left unset, without
     // disabling the other directive.
@@ -212,7 +214,28 @@ fn check_temporals(file: &OntologyFile, units: &UnitRegistry, diags: &mut Vec<Di
         );
     }
 
-    // Iterative walk over every fact value, descending into anonymous blocks.
+    for lit in fact_literals(file) {
+        if let Some(Err(msg)) = lit.resolve_temporal(&ctx) {
+            let span = match lit {
+                Literal::Temporal { span, .. } => *span,
+                _ => None,
+            };
+            diags.push(
+                DiagnosticBuilder::error(
+                    DiagnosticCode::INVALID_TEMPORAL,
+                    format!("invalid temporal literal: {msg}"),
+                )
+                .span_opt(span.map(Into::into))
+                .build(),
+            );
+        }
+    }
+}
+
+/// Every literal in fact values, descending into anonymous blocks and
+/// annotations.
+fn fact_literals(file: &OntologyFile) -> Vec<&Literal> {
+    let mut out = Vec::new();
     let mut stack: Vec<&FactValue> = Vec::new();
     for decl in &file.declarations {
         if let Declaration::Fact(f) = decl {
@@ -221,36 +244,7 @@ fn check_temporals(file: &OntologyFile, units: &UnitRegistry, diags: &mut Vec<Di
     }
     while let Some(value) = stack.pop() {
         match value {
-            FactValue::Literal { value: lit, .. } => {
-                if let Some(Err(msg)) = lit.resolve_temporal(&ctx) {
-                    let span = match lit {
-                        Literal::Temporal { span, .. } => *span,
-                        _ => None,
-                    };
-                    diags.push(
-                        DiagnosticBuilder::error(
-                            DiagnosticCode::INVALID_TEMPORAL,
-                            format!("invalid temporal literal: {msg}"),
-                        )
-                        .span_opt(span.map(Into::into))
-                        .build(),
-                    );
-                }
-                if let Some(Err(msg)) = lit.resolve_quantity_with(units) {
-                    let span = match lit {
-                        Literal::Quantity { span, .. } => *span,
-                        _ => None,
-                    };
-                    diags.push(
-                        DiagnosticBuilder::error(
-                            DiagnosticCode::INVALID_QUANTITY,
-                            format!("invalid quantity literal: {msg}"),
-                        )
-                        .span_opt(span.map(Into::into))
-                        .build(),
-                    );
-                }
-            }
+            FactValue::Literal { value: lit, .. } => out.push(lit),
             FactValue::Block { assertions, .. } => push_assertions(assertions, &mut stack),
             FactValue::Annotated { target, annotations, .. } => {
                 stack.push(target);
@@ -259,6 +253,68 @@ fn check_temporals(file: &OntologyFile, units: &UnitRegistry, diags: &mut Vec<Di
             _ => {}
         }
     }
+    out
+}
+
+/// **S007** for every malformed `quantity(...)` literal in `file`: fact values,
+/// query bodies and rule bodies. `index` supplies the project `unitdef`s.
+pub fn invalid_quantities(file: &OntologyFile, index: &SymbolIndex) -> Vec<Diagnostic> {
+    let (units, _) = crate::units::build_registry_from_units(index.units());
+    quantity_diags_for(file, &units)
+}
+
+fn quantity_diags_for(file: &OntologyFile, units: &UnitRegistry) -> Vec<Diagnostic> {
+    let mut lits = fact_literals(file);
+    for decl in &file.declarations {
+        match decl {
+            Declaration::Query(q) => lits.extend(q.body.literals()),
+            Declaration::Rule(r) => lits.extend(r.literals()),
+            _ => {}
+        }
+    }
+    lits.into_iter().filter_map(|l| invalid_quantity(l, units)).collect()
+}
+
+/// The one S007 builder: facts, queries and rules share it.
+fn invalid_quantity(lit: &Literal, units: &UnitRegistry) -> Option<Diagnostic> {
+    let Literal::Quantity { content, span, .. } = lit else { return None };
+    let err = dolfin_units::parse_quantity_with(content, units).err()?;
+    let hint = match &err {
+        dolfin_units::UnitError::UnknownUnit(tok) => suggest_unit(tok, units),
+        _ => None,
+    };
+    let mut b = DiagnosticBuilder::error(
+        DiagnosticCode::INVALID_QUANTITY,
+        format!("invalid quantity literal: {err}"),
+    )
+    .span_opt(span.map(Into::into));
+    if let Some(s) = hint {
+        b = b.help(format!("did you mean `{s}`?"));
+    }
+    Some(b.build())
+}
+
+/// Closest known unit for an unknown token: first a split into two known
+/// units joined by `.` (`kWh` → `kW.h`), else the nearest registered token by
+/// edit distance (ties broken alphabetically).
+// ponytail: first split wins (`kmh` -> `km.h`); rank against `/` forms if that proves wrong.
+fn suggest_unit(tok: &str, units: &UnitRegistry) -> Option<String> {
+    let split = tok.char_indices().skip(1).map(|(i, _)| tok.split_at(i)).find(|(a, b)| {
+        units.resolve(a).is_ok() && units.resolve(b).is_ok()
+    });
+    if let Some((a, b)) = split {
+        return Some(format!("{a}.{b}"));
+    }
+    let max = fuzzy_max_distance(tok.chars().count());
+    let builtins = dolfin_units::unit_names();
+    builtins
+        .iter()
+        .map(String::as_str)
+        .chain(units.user_tokens())
+        .map(|n| (edit_distance(tok, n), n))
+        .filter(|(d, _)| *d <= max)
+        .min()
+        .map(|(_, n)| n.to_string())
 }
 
 fn push_assertions<'a>(assertions: &'a [FactAssertion], stack: &mut Vec<&'a FactValue>) {
@@ -2736,6 +2792,111 @@ fact car a Vehicle
   topSpeed quantity(42 km/h as m/s)
 ";
         assert!(quantity_diags(src).is_empty());
+    }
+
+    #[test]
+    fn query_unknown_unit_flagged_with_hint() {
+        let src = "\
+concept Reading:
+  has imported: quantity
+
+query q:
+  ?r a Reading
+    imported [ > quantity(10 kWh) ]
+  return
+    ?r
+";
+        let diags = quantity_diags(src);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].span.is_some());
+        assert!(diags[0].message.contains("kWh"), "{}", diags[0].message);
+        let help = format!("{:?}", diags[0].help);
+        assert!(help.contains("kW.h"), "{help}");
+    }
+
+    #[test]
+    fn query_valid_unit_no_diagnostic() {
+        let src = "\
+concept Reading:
+  has imported: quantity
+
+query q:
+  ?r a Reading
+    imported [ > quantity(10 kW.h) ]
+  return
+    ?r
+";
+        assert!(quantity_diags(src).is_empty());
+    }
+
+    #[test]
+    fn rule_unknown_unit_flagged() {
+        let m = "\
+concept Reading:
+  has imported: quantity
+
+concept Big
+
+rule big:
+  match:
+    ?r a Reading
+    ?r imported [ > quantity(10 kWh) ]
+  then:
+    ?r a Big
+";
+        assert_eq!(quantity_diags(m).len(), 1);
+        let t = "\
+concept Reading:
+  has imported: quantity
+
+rule r2:
+  match:
+    ?r a Reading
+  then:
+    ?r imported quantity(3 zonks)
+";
+        assert_eq!(quantity_diags(t).len(), 1);
+    }
+
+    #[test]
+    fn query_package_unitdef_resolves_across_files() {
+        let units = parse("unitdef USD: scale 0.92 EUR\n");
+        let q = parse(
+            "concept Account:\n  has total: quantity\n  has other: quantity\n\nquery q:\n  ?a a Account\n    total [ > quantity(1200 USD) ]\n    other [ > quantity(3 zonks) ]\n  return\n    ?a\n",
+        );
+        let mut index = SymbolIndex::default();
+        index.add_file("units.dlf", &units);
+        index.add_file("q.dlf", &q);
+        let resolved = make_resolved(&q, &index);
+        let diags: Vec<_> = validate(&q, &index, &resolved)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::INVALID_QUANTITY)
+            .collect();
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("zonks"));
+    }
+
+    #[test]
+    fn as_conversion_in_query_ok() {
+        let src = "\
+concept Vehicle:
+  has speed: quantity
+
+query q:
+  ?v a Vehicle
+    speed [ > quantity(42 km/h as m/s) ]
+  return
+    ?v
+";
+        assert!(quantity_diags(src).is_empty());
+    }
+
+    #[test]
+    fn unknown_unit_hint_only_on_unknown() {
+        let src = "concept Vehicle\nfact car a Vehicle\n  odo quantity(5 km as s)\n";
+        let d = quantity_diags(src);
+        assert_eq!(d.len(), 1);
+        assert!(d[0].help.is_none(), "{:?}", d[0].help);
     }
 
     fn dimension_diags(src: &str) -> Vec<Diagnostic> {
