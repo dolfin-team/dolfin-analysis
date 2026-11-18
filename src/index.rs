@@ -589,12 +589,13 @@ impl SymbolIndex {
         self.by_file.get(path)?.symbols.get(name)
     }
 
-    /// Leading comments of the node at `span` in the file `path` (a symbol's
-    /// `file`), or in any file when `path` is `None`.
-    pub fn leading_comments(&self, path: Option<&str>, span: Span) -> &[Comment] {
+    /// Description comments (`CommentMap::description_comments`) of the node
+    /// at `span` in the file `path` (a symbol's `file`), or in any file when
+    /// `path` is `None`.
+    pub fn description_comments(&self, path: Option<&str>, span: Span) -> &[Comment] {
         match path {
-            Some(path) => self.by_file.get(path).map(|fs| fs.comments.leading_comments(&span)),
-            None => self.by_file.values().map(|fs| fs.comments.leading_comments(&span)).find(|c| !c.is_empty()),
+            Some(path) => self.by_file.get(path).map(|fs| fs.comments.description_comments(&span)),
+            None => self.by_file.values().map(|fs| fs.comments.description_comments(&span)).find(|c| !c.is_empty()),
         }
         .unwrap_or(&[])
     }
