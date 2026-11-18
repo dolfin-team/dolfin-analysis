@@ -18,14 +18,22 @@
 //!   line, or two body lines).
 //! - **S019** Two `has` fields of the same name (one property) giving
 //!   different `@iri_name <IRI>`.
+//! - **S045** `now()` compared with a value that is not a date, time or
+//!   date_time (an int, a duration, a concept…); **S046** (warning) with a
+//!   field whose type is unknown; **S047** (warning) a non-literal field
+//!   bound (`[ <= now() ]`, `[ >= $g ]`) on an unparenthesized `list of T [ … ]`
+//!   field, not enforced (quick fix `list of (T [ … ])`);
+//!   **S048** (warning) a `[ != x ]` bound with a non-literal `x`, not
+//!   enforced ([`check_now_comparisons`], [`field_bounds`]).
 
 use std::cell::LazyCell;
 
-use dolfin_diagnostic::{Diagnostic, DiagnosticBuilder, DiagnosticCode, FixSuggestion};
+use dolfin_diagnostic::{Diagnostic, DiagnosticBuilder, DiagnosticCode, FixSuggestion, TextEdit};
 use dolfin_units::UnitRegistry;
 use rowl::{
-    Cardinality, Declaration, Literal, OntologyFile, PropertyAxiom, PropertyDef, QualifiedName, RestrictionFiller,
-    TemporalKind, TypeRef, error::Span,
+    Cardinality, Collection, ComparisonOp, ConceptCondition, Condition, ConditionBlock, ConditionOperand, Constraint, ConstraintBlock,
+    Declaration, Expr, FieldConstraint, Object, Pattern, HasDeclaration, Literal, OntologyFile, PrimitiveKind, PropertyAxiom, PropertyDef,
+    QualifiedName, RestrictionFiller, TemporalKind, TypeRef, error::Span,
 };
 
 use crate::index::{Symbol, SymbolIndex, SymbolKind};
@@ -46,6 +54,7 @@ pub fn check_types(file: &OntologyFile, index: &SymbolIndex) -> Vec<Diagnostic> 
         ti: LazyCell::new(Box::new(|| index.type_index())),
         units: LazyCell::new(Box::new(|| crate::units::build_registry_from_units(index.units()).0)),
     };
+    check_now_comparisons(file, &lazies.ti, &mut diags);
 
     for decl in &file.declarations {
         // `(type, on an equivalent to statement)`
@@ -383,5 +392,270 @@ fn kind_label(kind: &SymbolKind) -> &'static str {
         SymbolKind::Prefix => "a prefix",
         SymbolKind::Individual { .. } => "an individual",
         SymbolKind::FactInstance => "a fact",
+    }
+}
+
+/// What `now()` stands for against a value of type `t`: the instant
+/// (`DateTime`), its UTC date part (`Date`) or time-of-day part (`Time`).
+/// `Err`: what `t` is (`type int`), for a value that never compares with it.
+pub fn now_kind_of(t: &TypeRef) -> Result<TemporalKind, String> {
+    match t {
+        TypeRef::Primitive { kind, .. } => now_kind_of_primitive(kind),
+        TypeRef::Named { name, .. } => Err(format!("type `{}`", name.last())),
+        _ => Err("a class expression".into()),
+    }
+}
+
+/// [`now_kind_of`] of a primitive type.
+pub fn now_kind_of_primitive(kind: &PrimitiveKind) -> Result<TemporalKind, String> {
+    match kind {
+        PrimitiveKind::Date => Ok(TemporalKind::Date),
+        PrimitiveKind::Time => Ok(TemporalKind::Time),
+        PrimitiveKind::DateTime => Ok(TemporalKind::DateTime),
+        k => Err(format!("type {}", k.name())),
+    }
+}
+
+/// [`now_kind_of`] of the values of property `name`: `own`, the type of the
+/// owner's own `has name` (exact), else every range the type index knows for
+/// a property of that local name. `Ok(None)`: no such property. Shared by
+/// S045 / S046 and the SHACL / N3 lowering, so both read one type.
+pub fn now_kind(own: Option<&TypeRef>, ti: Option<&TypeIndex>, name: &str) -> Result<Option<TemporalKind>, String> {
+    if let Some(t) = own {
+        return now_kind_of(t).map(Some);
+    }
+    let Some(ti) = ti else { return Ok(None) };
+    let mut kinds: Vec<Result<TemporalKind, String>> = Vec::new();
+    for v in ti.props_named(name).iter().flat_map(|&id| ti.range(id)) {
+        let k = match v {
+            ValueType::Primitive(k) => now_kind_of_primitive(k),
+            ValueType::Class(_) => Err("a concept".to_string()),
+            ValueType::Quantity(d) => Err(format!("a quantity ({d})")),
+        };
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    }
+    match kinds.as_slice() {
+        [] => Ok(None),
+        [one] => one.clone().map(Some),
+        _ => {
+            let label = |k: &Result<TemporalKind, String>| match k {
+                Ok(k) => k.keyword().to_string(),
+                Err(e) => e.trim_start_matches("type ").to_string(),
+            };
+            Err(format!("several types ({})", kinds.iter().map(label).collect::<Vec<_>>().join(", ")))
+        }
+    }
+}
+
+/// A bound operand that is a literal, a negated numeric literal (`-90`,
+/// parsed as `UnaryOp::Neg(Literal)`) folded: the single "facet or check"
+/// test. A literal bound is an `xsd:` / `sh:` facet, any other a check.
+pub fn literal_bound(e: &Expr) -> Option<Literal> {
+    match e {
+        Expr::Literal { value, .. } => Some(value.clone()),
+        Expr::UnaryOp { op: rowl::UnaryOp::Neg, operand, .. } => match &**operand {
+            Expr::Literal { value: Literal::Int { value, span }, .. } => Some(Literal::Int { value: -value, span: *span }),
+            Expr::Literal { value: Literal::Float { value, span }, .. } => Some(Literal::Float { value: -value, span: *span }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The `has` line bounds whose operand is not a literal (`now()`, `$g`,
+/// arithmetic; [`literal_bound`]), `=` excluded (a derived field), each with
+/// whether it is enforced: the lowering turns those into checks
+/// (`irukame::shacl::now_bound_checks`). Not enforced: an unparenthesized
+/// `list of T [ op x ]` one (S047: the check would read the list node;
+/// `list of (T [ op x ])` checks each member, SHACL by `rdf:rest*/rdf:first`,
+/// N3 up to `MAX_LIST_KEY`+1 members), a `!=` one (S048).
+pub fn field_bounds(has: &[HasDeclaration]) -> impl Iterator<Item = (&HasDeclaration, &FieldConstraint, bool)> {
+    has.iter().flat_map(|h| {
+        h.constraints
+            .iter()
+            .filter(|c| c.operator != ComparisonOp::Equal && literal_bound(&c.value).is_none())
+            .map(move |c| (h, c, c.operator.facet().is_some() && (h.collection != Some(Collection::List) || h.element_constraints)))
+    })
+}
+
+const NOW_HELP: &str =
+    "`now()` compares with a `date_time`, and with its UTC date / time-of-day part for a `date` / `time` field";
+
+/// **S045** / **S046** over every comparison with `now()`, **S047** / **S048**
+/// over non-literal `has` bounds: the
+/// `has … [ <= now() ]` bounds of concepts and reified properties, and the
+/// `check` / `equivalent to` blocks (`[ f [ <= now() ] ]`, `[ now() < x ]`).
+/// The type index is built only on a field the owner does not declare.
+fn check_now_comparisons(file: &OntologyFile, ti: &LazyCell<TypeIndex, Box<dyn FnOnce() -> TypeIndex + '_>>, diags: &mut Vec<Diagnostic>) {
+    let s045 = |what: &str, err: &str, span: Option<Span>| {
+        DiagnosticBuilder::error(DiagnosticCode::NOW_INCOMPARABLE, format!("{what} is {err}: it never compares with `now()`"))
+            .span_opt(span.map(Into::into))
+            .help(NOW_HELP)
+            .build()
+    };
+    for decl in &file.declarations {
+        let (has, conditions): (&[HasDeclaration], &[ConceptCondition]) = match decl {
+            Declaration::Concept(c) => (&c.has_declarations, &c.conditions),
+            Declaration::Property(p) => (&p.has, &[]),
+            Declaration::Rule(r) => {
+                now_patterns(&r.match_block.patterns, ti, &s045, diags);
+                continue;
+            }
+            _ => continue,
+        };
+        // One S047 fix per `has` line: it moves the whole block, a second one
+        // would nest the parentheses (`--fix` applies every fix).
+        let mut fixed: Option<&HasDeclaration> = None;
+        for (h, c, enforced) in field_bounds(has) {
+            let not_enforced = |code, why: String| {
+                DiagnosticBuilder::warning(
+                    code,
+                    format!("`[ {} {} ]` on `{}` is not enforced: {why}", c.operator.symbol(), c.value, h.name),
+                )
+                .span_opt(c.span.map(Into::into))
+            };
+            // S045 is about `now()` only: a `$g` / arithmetic operand's
+            // comparability is the condition compiler's (S015).
+            if let (Expr::Now { .. }, Err(e)) = (&c.value, now_kind_of(&h.type_ref)) {
+                diags.push(s045(&format!("`{}`", h.name), &e, c.span));
+            } else if c.operator.facet().is_none() {
+                let why = format!("`{}` bounds are not supported with a non-literal operand", c.operator.symbol());
+                diags.push(not_enforced(DiagnosticCode::NOW_BOUND_UNSUPPORTED_OPERATOR, why).build());
+            } else if !enforced {
+                let why = format!("`{}` is a `list of` field: the bound reads the list, not its members", h.name);
+                let mut d = not_enforced(DiagnosticCode::NOW_BOUND_NOT_ENFORCED, why).help(format!("write `list of ({} [ … ])` to bound each element", h.type_ref));
+                if let (None, None, Some(ts), Some(hs)) = (fixed.filter(|f| std::ptr::eq(*f, h)), h.derived_value(), h.type_ref.span(), h.span) {
+                    fixed = Some(h);
+                    let (ts, hs): (dolfin_diagnostic::Span, dolfin_diagnostic::Span) = (ts.into(), hs.into());
+                    d = d.fix(FixSuggestion::new(
+                        format!("Bound each element: `list of ({} [ … ])`", h.type_ref),
+                        vec![TextEdit::new(dolfin_diagnostic::Span::at(ts.start), "("), TextEdit::new(dolfin_diagnostic::Span::at(hs.end), ")")],
+                    ));
+                }
+                diags.push(d.build());
+            }
+        }
+        for cond in conditions {
+            let block = match cond {
+                ConceptCondition::EquivalentTo { block, .. } | ConceptCondition::Check { block, .. } => block,
+            };
+            now_block(block, None, false, has, ti, &s045, diags);
+        }
+    }
+}
+
+/// **S045** / **S046** for `now()` compared with the values of property
+/// `name`: `own`, the owner's `has name` type, else by name over the package.
+fn now_field(
+    name: &str,
+    own: Option<&TypeRef>,
+    ti: &LazyCell<TypeIndex, Box<dyn FnOnce() -> TypeIndex + '_>>,
+    s045: &dyn Fn(&str, &str, Option<Span>) -> Diagnostic,
+    span: Option<Span>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let kind = if own.is_some() { now_kind(own, None, name) } else { now_kind(None, Some(&**ti), name) };
+    match kind {
+        Ok(Some(_)) => {}
+        Err(e) => diags.push(s045(&format!("`{name}`"), &e, span)),
+        Ok(None) => diags.push(
+            DiagnosticBuilder::warning(
+                DiagnosticCode::NOW_TYPE_UNKNOWN,
+                format!("cannot tell the type of `{name}`: `now()` is compared as a date_time; declare it with `has` in this concept"),
+            )
+            .span_opt(span.map(Into::into))
+            .help(NOW_HELP)
+            .build(),
+        ),
+    }
+}
+
+/// A rule's `match:` patterns: `?x p [ op now() ]` (and `[ ?v op now() ]`,
+/// nested `[ p [ … ] ]`) is typed by `p`, as a condition's `[ p [ … ] ]`.
+/// A `?v [ op now() ]` filter names no property: typed at lowering only.
+fn now_patterns(
+    patterns: &[Pattern],
+    ti: &LazyCell<TypeIndex, Box<dyn FnOnce() -> TypeIndex + '_>>,
+    s045: &dyn Fn(&str, &str, Option<Span>) -> Diagnostic,
+    diags: &mut Vec<Diagnostic>,
+) {
+    fn block(
+        b: &ConstraintBlock,
+        property: Option<&str>,
+        ti: &LazyCell<TypeIndex, Box<dyn FnOnce() -> TypeIndex + '_>>,
+        s045: &dyn Fn(&str, &str, Option<Span>) -> Diagnostic,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        for c in &b.constraints {
+            match c {
+                Constraint::Comparison { value: Expr::Now { span }, .. } => {
+                    if let Some(name) = property {
+                        now_field(name, None, ti, s045, *span, diags);
+                    }
+                }
+                Constraint::PropertyConstraint { property, block: b, .. } => {
+                    block(b, Some(&property.last()), ti, s045, diags)
+                }
+                Constraint::PropertyValue { property, value: Object::Constraint { block: b }, .. } => {
+                    block(b, Some(&property.last()), ti, s045, diags)
+                }
+                _ => {}
+            }
+        }
+    }
+    for p in patterns {
+        match p {
+            Pattern::Triple { property, object: Object::Constraint { block: b }, .. } => {
+                block(b, Some(&property.last()), ti, s045, diags)
+            }
+            Pattern::Quantified { patterns, .. } | Pattern::Aggregate { patterns, .. } => {
+                now_patterns(patterns, ti, s045, diags)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `block` on `subject` (`None`: the focus node, a concept); `direct`:
+/// `subject` is a field of the focus node, whose `has` lines are `focus`.
+fn now_block(
+    block: &ConditionBlock,
+    subject: Option<&str>,
+    direct: bool,
+    focus: &[HasDeclaration],
+    ti: &LazyCell<TypeIndex, Box<dyn FnOnce() -> TypeIndex + '_>>,
+    s045: &dyn Fn(&str, &str, Option<Span>) -> Diagnostic,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let field = |name: &str, own_field: bool, span: Option<Span>, diags: &mut Vec<Diagnostic>| {
+        let own = own_field.then(|| focus.iter().find(|h| h.name == name)).flatten().map(|h| &h.type_ref);
+        now_field(name, own, ti, s045, span, diags);
+    };
+    for c in &block.conditions {
+        match c {
+            Condition::Comparison { value: ConditionOperand::Expr { value: Expr::Now { span } }, .. } => match subject {
+                None => diags.push(s045("the focus node", "a concept", *span)),
+                Some(name) => field(name, direct, *span, diags),
+            },
+            Condition::NowComparison { value, span, .. } => match value {
+                ConditionOperand::Expr { value: Expr::Literal { value: Literal::Temporal { kind, .. }, .. } }
+                    if *kind != TemporalKind::Duration => {}
+                ConditionOperand::Expr { value: Expr::Literal { .. } } => {
+                    diags.push(s045("the value", "not a date, time or date_time", *span))
+                }
+                ConditionOperand::Focus { focus: f } => match &f.field {
+                    Some(name) => field(name, true, *span, diags),
+                    None => diags.push(s045("`$`", "a concept", *span)),
+                },
+                // `?v`, arithmetic: typed at lowering only.
+                ConditionOperand::Expr { .. } => {}
+            },
+            Condition::Property { property, block: Some(b), .. } => {
+                now_block(b, Some(&property.last()), subject.is_none(), focus, ti, s045, diags);
+            }
+            _ => {}
+        }
     }
 }
