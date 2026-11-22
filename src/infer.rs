@@ -3,8 +3,9 @@
 //! A closed-world, advisory view of the ontology: the transitive `sub`
 //! hierarchy, which properties apply to each concept (own + inherited), and
 //! the cardinality / value-type constraints on each (concept, property) pair.
-//! It is derived from the same declarations the Turtle compiler reads and
-//! never feeds back into validation.
+//! It is derived from the same declarations the Turtle compiler reads. Some
+//! validation reads it too: S010 (missing required field) and S049 (a
+//! concept that can have no instance, [`empty`]).
 //!
 //! Sources, in priority order:
 //! 1. `has` declarations inside a concept (the closed-world shape),
@@ -21,6 +22,7 @@ use rowl::package::namespace_key;
 use std::collections::{HashMap, HashSet};
 
 pub mod node;
+pub mod empty;
 pub mod facts;
 pub mod suggest;
 pub mod rules;
@@ -112,6 +114,14 @@ pub struct TypeIndex {
     /// `with p: = X` values of each class's own `sub` / `equivalent to`
     /// (forward p, last name segment): every instance has a `p` (OWL hasValue).
     implied: HashMap<ClassId, HashSet<String>>,
+    /// `one of` classes → number of distinct member names (the grammar keeps
+    /// duplicates; members are `Owner_Member`, so distinct names are distinct
+    /// individuals).
+    enum_sizes: HashMap<ClassId, usize>,
+    /// For every `(c, p)` of `constraints`: the class whose declaration gave
+    /// the merged min, and the one that gave the merged max (`None`: unbounded).
+    /// Ties go to the smaller class name, so labels are stable.
+    bound_from: HashMap<(ClassId, PropId), (ClassId, Option<ClassId>)>,
 }
 
 /// What the checks need to know of a reified property (see `validate::check_reified_properties`).
@@ -167,6 +177,9 @@ impl TypeIndex {
                 match decl {
                     Declaration::Concept(c) => {
                         let id = idx.classes.intern(ns, c.name.get());
+                        if let Some(vs) = &c.one_of {
+                            idx.enum_sizes.insert(id, vs.iter().map(|v| v.name.as_str()).collect::<HashSet<_>>().len());
+                        }
                         // `^p: = X` gives X a `p`, not the instance: left out.
                         for v in c.implied_values().into_iter().filter(|v| !v.inverse) {
                             idx.implied.entry(id).or_default().insert(v.property.last());
@@ -288,6 +301,21 @@ impl TypeIndex {
             let heirs = idx.subclasses[declaring as usize].iter().copied();
             for c in std::iter::once(declaring).chain(heirs) {
                 idx.applicable[c as usize].insert(pid);
+                let prev = idx.constraints.get(&(c, pid)).map(|k| (k.min, k.max));
+                let name = |x: ClassId| idx.classes.full[x as usize].as_str();
+                let from = match (prev, idx.bound_from.get(&(c, pid))) {
+                    (Some((pmin, pmax)), Some(&(lo, hi))) => {
+                        let lo = if decl.min > pmin || (decl.min == pmin && name(declaring) < name(lo)) { declaring } else { lo };
+                        let hi = match (decl.max, pmax) {
+                            (Some(b), Some(a)) if b < a || (b == a && hi.is_none_or(|h| name(declaring) < name(h))) => Some(declaring),
+                            (Some(_), None) => Some(declaring),
+                            _ => hi,
+                        };
+                        (lo, hi)
+                    }
+                    _ => (declaring, decl.max.map(|_| declaring)),
+                };
+                idx.bound_from.insert((c, pid), from);
                 merge(&mut idx.constraints, (c, pid), decl.min, decl.max, Vec::new());
                 let merged = idx.constraints.get_mut(&(c, pid)).unwrap();
                 for r in &decl.ranges {
@@ -436,6 +464,36 @@ impl TypeIndex {
 
     pub fn constraint(&self, c: ClassId, p: PropId) -> Option<&PropConstraint> {
         self.constraints.get(&(c, p))
+    }
+
+    /// Number of distinct members of a `one of` class; `None` for any other class.
+    pub fn enum_size(&self, c: ClassId) -> Option<usize> {
+        self.enum_sizes.get(&c).copied()
+    }
+
+    /// The classes whose declarations gave the merged min and max of
+    /// [`Self::constraint`]`(c, p)` (max `None`: unbounded).
+    pub fn bound_from(&self, c: ClassId, p: PropId) -> Option<(ClassId, Option<ClassId>)> {
+        self.bound_from.get(&(c, p)).copied()
+    }
+
+    /// Last `.` segment of a class name (`Manager` for `hr.Manager`).
+    pub fn last_name(&self, c: ClassId) -> &str {
+        let full = self.class_name(c);
+        full.rsplit('.').next().unwrap_or(full)
+    }
+
+    /// Name of a class for messages: [`Self::last_name`], or the full name
+    /// when another namespace has a class of that name.
+    pub fn display_name(&self, c: ClassId) -> String {
+        let last = self.last_name(c);
+        if self.classes_named(last).len() > 1 { self.class_name(c).to_owned() } else { last.to_owned() }
+    }
+
+    /// Last `.` segment of a property name.
+    pub fn prop_last_name(&self, p: PropId) -> &str {
+        let full = self.prop_name(p);
+        full.rsplit('.').next().unwrap_or(full)
     }
 
     /// Classes that declare `p` (a subject of `p` is one of them, or a subclass).
@@ -631,7 +689,7 @@ pub(crate) fn side_bounds(card: Option<&Cardinality>) -> (usize, Option<usize>) 
 /// `has.bounds()` for fact checking. Infer counts every list MEMBER
 /// (`infer/facts.rs` flattens `list(a, b, c)`; `infer/node.rs` compares the
 /// count with max), not list nodes. So a `list of` field has no max here.
-fn has_bounds(has: &HasDeclaration) -> (usize, Option<usize>) {
+pub(crate) fn has_bounds(has: &HasDeclaration) -> (usize, Option<usize>) {
     let (min, max) = has.bounds();
     if has.collection == Some(Collection::List) { (min, None) } else { (min, max) }
 }

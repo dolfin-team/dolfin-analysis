@@ -269,6 +269,13 @@ fn check(idx: &TypeIndex, t: &Typing, p: PropId, value: AssertedValue, all: &[As
     Ok(())
 }
 
+/// Whether a `value` literal of one datatype fits a `target` datatype: the
+/// same one, or `int` into `float` (the one widening). The single place for
+/// widening rules: S049 disjointness ([`super::empty`]) reads it too.
+pub(crate) fn primitive_fits(value: PrimitiveKind, target: PrimitiveKind) -> bool {
+    value == target || (value == PrimitiveKind::Int && target == PrimitiveKind::Float)
+}
+
 pub(crate) fn value_fits(value: AssertedValue, range: &[ValueType]) -> bool {
     // ponytail: a quantity range accepts anything, as it did while unresolved;
     // check literal kinds against it once facts carry a quantity kind.
@@ -278,8 +285,7 @@ pub(crate) fn value_fits(value: AssertedValue, range: &[ValueType]) -> bool {
     match value {
         AssertedValue::Literal(None) => true,
         AssertedValue::Literal(Some(k)) => {
-            range.contains(&ValueType::Primitive(k))
-                || (k == PrimitiveKind::Int && range.contains(&ValueType::Primitive(PrimitiveKind::Float)))
+            range.iter().any(|v| matches!(v, ValueType::Primitive(t) if primitive_fits(k, *t)))
         }
         AssertedValue::Node(_) => range.iter().any(|v| matches!(v, ValueType::Class(_))),
     }

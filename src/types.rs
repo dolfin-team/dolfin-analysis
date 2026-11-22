@@ -25,6 +25,10 @@
 //!   field, not enforced (quick fix `list of (T [ … ])`);
 //!   **S048** (warning) a `[ != x ]` bound with a non-literal `x`, not
 //!   enforced ([`check_now_comparisons`], [`field_bounds`]).
+//! - **S049** A concept that can have no instance (merged cardinality,
+//!   disjoint required ranges, too few enum members, empty superconcept or
+//!   required range, see [`crate::infer::empty`]). Facts typed with one are
+//!   in `validate.rs`. See [`check_unsatisfiable`].
 
 use std::cell::LazyCell;
 
@@ -37,7 +41,8 @@ use rowl::{
 };
 
 use crate::index::{Symbol, SymbolIndex, SymbolKind};
-use crate::infer::{TypeIndex, ValueType};
+use crate::infer::empty::Emptiness;
+use crate::infer::{ClassId, PropId, TypeIndex, ValueType};
 
 /// Built on the first `with p: > v`, or (`ti`) on the first S004 `with p: X`
 /// whose `X` is an individual, only: other files pay nothing.
@@ -55,6 +60,7 @@ pub fn check_types(file: &OntologyFile, index: &SymbolIndex) -> Vec<Diagnostic> 
         units: LazyCell::new(Box::new(|| crate::units::build_registry_from_units(index.units()).0)),
     };
     check_now_comparisons(file, &lazies.ti, &mut diags);
+    check_unsatisfiable(file, index, &lazies.ti, &mut diags);
 
     for decl in &file.declarations {
         // `(type, on an equivalent to statement)`
@@ -381,6 +387,107 @@ fn check_cardinality(card: &Cardinality, span: Option<Span>, diags: &mut Vec<Dia
                 .build(),
             );
         }
+}
+
+/// **S049** — one error per concept of `file` that can have no instance, at
+/// its name. A concept empty only through an empty superconcept is left to
+/// that root. A min > max on one line is S006's, so not repeated here.
+// ponytail: no gate (property sides in other files constrain a concept too),
+// so this may build the TypeIndex when no other check did; validate_facts
+// builds its own too. Cache it (index.rs `type_index`) if profiles show it.
+fn check_unsatisfiable(
+    file: &OntologyFile,
+    index: &SymbolIndex,
+    ti: &LazyCell<TypeIndex, Box<dyn FnOnce() -> TypeIndex + '_>>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let concepts = file.concepts_as_ref();
+    if concepts.is_empty() {
+        return;
+    }
+    let ti: &TypeIndex = ti;
+    let empty = ti.empty_classes();
+    if empty.is_empty() {
+        return;
+    }
+    for c in concepts {
+        let Some(id) = local_class(ti, file, c.name.get()) else { continue };
+        let Some(reason) = empty.get(&id) else { continue };
+        let mut b = DiagnosticBuilder::error(DiagnosticCode::UNSATISFIABLE_CONCEPT, ti.explain_empty(id, &empty))
+            .span_opt(c.name.span.or(c.span).map(Into::into));
+        match reason {
+            Emptiness::Super(_) => continue,
+            Emptiness::Bounds { prop, min, max, min_from, max_from } => {
+                let lo = bound_span(ti, file, index, *min_from, *prop, |lo, _| lo == *min);
+                let hi = bound_span(ti, file, index, *max_from, *prop, |_, hi| hi == Some(*max));
+                if lo.is_some() && lo == hi {
+                    continue; // one declaration: S006
+                }
+                for (s, msg) in [(lo, format!("at least {min} here")), (hi, format!("at most {max} here"))] {
+                    if let Some((span, true)) = s {
+                        b = b.label(span.into(), msg);
+                    }
+                }
+            }
+            _ => {}
+        }
+        diags.push(b.build());
+    }
+}
+
+/// The class of concept `name` declared in `file`: the exact
+/// `<header>.<name>` id, else the one class a bare `name` resolves to.
+// ponytail: a header-less file in a stem namespace with an ambiguous name is
+// skipped; give the checks the file's own namespace if it matters.
+fn local_class(ti: &TypeIndex, file: &OntologyFile, name: &str) -> Option<ClassId> {
+    if let Some(id) = file.namespace_header.as_ref().and_then(|h| ti.class_id(&format!("{}.{name}", h.full()))) {
+        return Some(id);
+    }
+    match ti.classes_for(&QualifiedName::default(), file, &QualifiedName::from_single(name.to_owned()))[..] {
+        [id] => Some(id),
+        _ => None,
+    }
+}
+
+/// Span of the declaration of `prop` on `class` whose `(min, max)` passes
+/// `fits`: a `has` line, else a `property prop: Class -> …` side. `true`
+/// when it is in `file`.
+fn bound_span(
+    ti: &TypeIndex,
+    file: &OntologyFile,
+    index: &SymbolIndex,
+    class: ClassId,
+    prop: PropId,
+    fits: impl Fn(usize, Option<usize>) -> bool,
+) -> Option<(Span, bool)> {
+    let last = ti.last_name(class);
+    let (def, schema, here) = if local_class(ti, file, last) == Some(class) {
+        (file.concepts_as_ref().into_iter().find(|d| *d.name.get() == last)?, file, true)
+    } else {
+        let (path, def) = index.concept_in_file(ti.class_name(class))?;
+        (def, index.file_schema(path)?, false)
+    };
+    let name = ti.prop_last_name(prop);
+    let has = def.has_declarations.iter().filter(|h| h.name == name).find(|h| {
+        let (lo, hi) = crate::infer::has_bounds(h);
+        fits(lo, hi)
+    });
+    let span = has.map(|h| h.span).unwrap_or_else(|| {
+        schema.declarations.iter().find_map(|d| match d {
+            Declaration::Property(p)
+                if *p.name.get() == name
+                    && p.domains().any(|t| matches!(t, TypeRef::Named { name, .. } if name.last() == last))
+                    && {
+                        let (lo, hi) = crate::infer::side_bounds(p.range_cardinality.as_ref());
+                        fits(lo, hi)
+                    } =>
+            {
+                Some(p.span)
+            }
+            _ => None,
+        })?
+    })?;
+    Some((span, here))
 }
 
 fn kind_label(kind: &SymbolKind) -> &'static str {

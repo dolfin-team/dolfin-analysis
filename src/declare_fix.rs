@@ -240,7 +240,7 @@ pub(crate) fn add_any_fix(
         .chain(ancestors)
         .filter_map(|c| {
             let full = types.class_name(c);
-            let local = full.rsplit('.').next().unwrap_or(full);
+            let local = types.last_name(c);
             // Same file first, when the fact's own resolution picks this class.
             let here = file.concepts_as_ref().into_iter().find(|d| *d.name.get() == local);
             if let Some(def) = here.filter(|_| types.classes_for(&ns, file, &QualifiedName::from_single(local.to_owned())) == [c]) {

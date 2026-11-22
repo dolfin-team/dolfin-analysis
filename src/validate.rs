@@ -29,6 +29,7 @@
 //! - **S043** (info, in `types.rs`) `with p: OP v` left out of the OWL output: a quantity value or `!=`
 //! - **S044** (info) property `equivalent to <path>` other than `q` / `^q`: only path ⇒ p is
 //!   inferred (plus a no-self-loop note for a top-level `q*` without a self-loop domain)
+//! - **S049** Fact typed with a concept that can have no instance (concept side in `types.rs`)
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -506,10 +507,12 @@ fn validate_facts(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
         .collect();
     let types = index.type_index();
     let entailed = Entailed::new(index);
+    let empty = if fact_ids.is_empty() { Default::default() } else { types.empty_classes() };
 
     for decl in &file.declarations {
         let Declaration::Fact(f) = decl else { continue };
         check_required_fields(f, file, index, &types, &entailed, diags);
+        check_fact_satisfiable(f, file, &types, &empty, diags);
         check_edge_annotations(f, file, &types, diags);
 
         // §7.1 — each type name must resolve to a known concept.
@@ -534,6 +537,32 @@ fn validate_facts(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
         // and unknown property names (S004).
         let ctx = format!("fact `{}`", f.id);
         check_fact_assertions(&f.assertions, f, &fact_ids, index, &types, file, &ctx, true, diags);
+    }
+}
+
+/// **S049** — a fact typed with a concept that can have no instance (the
+/// concept side is `types::check_unsatisfiable`). The type resolves as S010
+/// does (default namespace): an ambiguous name is skipped.
+fn check_fact_satisfiable(
+    f: &rowl::ast::FactDef,
+    file: &OntologyFile,
+    types: &crate::infer::TypeIndex,
+    empty: &HashMap<crate::infer::ClassId, crate::infer::empty::Emptiness>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for type_qn in &f.types {
+        let [class] = types.classes_for(&QualifiedName::default(), file, type_qn)[..] else { continue };
+        if !empty.contains_key(&class) {
+            continue;
+        }
+        diags.push(
+            DiagnosticBuilder::error(
+                DiagnosticCode::UNSATISFIABLE_CONCEPT,
+                format!("fact `{}` has type `{}`: {}", f.id, type_qn.full(), types.explain_empty(class, empty)),
+            )
+            .span_opt(type_qn.span.or(f.id_span).map(Into::into))
+            .build(),
+        );
     }
 }
 
@@ -571,7 +600,7 @@ impl<'a> Entailed<'a> {
 
 /// Last name segment of a property, as S010 compares them.
 fn prop_last(types: &crate::infer::TypeIndex, p: crate::infer::PropId) -> &str {
-    types.prop_name(p).rsplit('.').next().unwrap_or_default()
+    types.prop_last_name(p)
 }
 
 /// **S010** — every field whose merged cardinality (own + inherited, see
