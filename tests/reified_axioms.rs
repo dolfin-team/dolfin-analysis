@@ -1,8 +1,10 @@
 //! Axioms on reified properties (step 4/6): `reflexive` / `transitive`
 //! follow the link a property's edges have (its own, or its reified inverse
 //! partner's), and inherited required annotations (`inverse of`, `sub`).
+//! A plain `p sub r` inherits `r`'s annotations: no S037 for it (S037 is a
+//! domain / range mismatch), its edges are S038's.
 use dolfin_analysis::infer::TypeIndex;
-use dolfin_analysis::{analyze, analyze_with_index, Diagnostic, DiagnosticCode, SymbolIndex};
+use dolfin_analysis::{analyze, analyze_with_index, Diagnostic, DiagnosticCode, Severity, SymbolIndex};
 
 fn parse(src: &str) -> rowl::OntologyFile {
     let parsed = rowl::parser::parse_ontology(src);
@@ -71,24 +73,47 @@ fn reflexive_sub_inherits_required() {
     assert!(d[0].message.contains("`uses`"), "{}", d[0].message);
 }
 #[test]
-fn reflexive_plain_sub_required_only_sub_plain() {
+fn reflexive_plain_sub_reified_no_s035() {
+    // S035 reads the property's own link (`link_owner`): plain `main` has none.
     let s = format!("{USES}property main: any Recipe -> any Ingredient\n  sub uses\n  reflexive\n");
     assert_eq!(count(&s, DiagnosticCode::REIFIED_REFLEXIVE_REQUIRED), 0);
-    assert_eq!(count(&s, DiagnosticCode::SUB_OF_REIFIED), 1);
+    assert_eq!(count(&s, DiagnosticCode::SUB_DOMAIN_RANGE), 0);
 }
 
 // Transitive
 #[test]
-fn transitive_reified_rejected() {
+fn transitive_reified_optional_warns() {
     let s = format!("{P}property knows: any Person -> any Person\n  has since: optional date\n  transitive\n");
-    assert_eq!(count(&s, DiagnosticCode::REIFIED_TRANSITIVE), 1);
+    let d = diags(&s, DiagnosticCode::REIFIED_TRANSITIVE);
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].severity, Severity::Warning);
 }
 #[test]
-fn transitive_inverse_partner_rejected() {
+fn transitive_inverse_partner_required_is_error() {
+    // LENDS: `amount: one decimal` is required.
     let s = format!("{P}{LENDS}property borrows_from: any Person -> any Person\n  inverse of lends\n  transitive\n");
     let d = diags(&s, DiagnosticCode::REIFIED_TRANSITIVE);
     assert_eq!(d.len(), 1);
-    assert!(d[0].message.contains("`lends`"), "{}", d[0].message);
+    assert!(d[0].message.contains("`lends`") && d[0].message.contains("`amount`"), "{}", d[0].message);
+    assert_eq!(d[0].severity, Severity::Error);
+}
+#[test]
+fn transitive_inverse_partner_optional_warns() {
+    let s = format!(
+        "{P}property knows: any Person -> any Person\n  has since: optional date\nproperty known_by: any Person -> any Person\n  inverse of knows\n  transitive\n"
+    );
+    let d = diags(&s, DiagnosticCode::REIFIED_TRANSITIVE);
+    assert_eq!(d.len(), 1);
+    assert!(d[0].message.contains("`knows`"), "{}", d[0].message);
+    assert_eq!(d[0].severity, Severity::Warning);
+}
+#[test]
+fn transitive_sub_inherits_required() {
+    let s = format!("{USES}property main: any Recipe -> any Ingredient\n  sub uses\n  has rank: optional integer\n  transitive\n");
+    let d = diags(&s, DiagnosticCode::REIFIED_TRANSITIVE);
+    assert_eq!(d.len(), 1);
+    assert!(d[0].message.contains("`uses`") && d[0].message.contains("`q`"), "{}", d[0].message);
+    assert_eq!(d[0].severity, Severity::Error);
 }
 #[test]
 fn transitive_plain_sub_reified_optional_ok() {
@@ -117,25 +142,23 @@ fn symmetric_person_company_warns() {
     assert_eq!(count(&plain, DiagnosticCode::SYMMETRIC_SIDES_MISMATCH), 0);
 }
 #[test]
-fn plain_sub_reified_required_is_sub_plain() {
+fn plain_sub_reified_required_ok() {
     let s = format!("{USES}property main: any Recipe -> any Ingredient\n  sub uses\n");
-    assert_eq!(count(&s, DiagnosticCode::SUB_OF_REIFIED), 1);
+    assert_eq!(count(&s, DiagnosticCode::SUB_DOMAIN_RANGE), 0);
 }
 #[test]
 fn plain_sub_reified_optional_ok() {
     let s = format!(
         "{P}property knows: any Person -> any Person\n  has since: optional date\nproperty friend: any Person -> any Person\n  sub knows\n"
     );
-    assert_eq!(count(&s, DiagnosticCode::SUB_OF_REIFIED), 0);
+    assert_eq!(count(&s, DiagnosticCode::SUB_DOMAIN_RANGE), 0);
 }
 #[test]
-fn inverse_plus_sub_reified_required_still_sub_plain() {
-    // `borrows_from` has no `has` lines of its own, so no roles to sub-property:
-    // a gap kept from step 1 (see check_reified_properties).
+fn inverse_plus_sub_reified_required_ok() {
     let s = format!(
         "{P}{LENDS}property owes: any Person -> any Person\n  has amount: one decimal\nproperty borrows_from: any Person -> any Person\n  inverse of lends\n  sub owes\n"
     );
-    assert_eq!(count(&s, DiagnosticCode::SUB_OF_REIFIED), 1);
+    assert_eq!(count(&s, DiagnosticCode::SUB_DOMAIN_RANGE), 0);
 }
 #[test]
 fn cross_file_inverse_inherits_required() {

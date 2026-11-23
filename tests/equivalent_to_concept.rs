@@ -15,7 +15,7 @@ fn codes(src: &str) -> Vec<(DiagnosticCode, String)> {
 #[test]
 fn undefined_name_is_reported() {
     let d = codes("concept Parent:\n  equivalent to Ghost\n");
-    assert!(d.iter().any(|(c, m)| *c == DiagnosticCode::UNRESOLVED_TYPE && m.contains("Ghost")), "{d:?}");
+    assert_eq!(d.iter().filter(|(c, m)| *c == DiagnosticCode::UNRESOLVED_TYPE && m.contains("Ghost")).count(), 1, "{d:?}");
 }
 
 #[test]

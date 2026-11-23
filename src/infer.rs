@@ -363,6 +363,13 @@ impl TypeIndex {
         Scope::new(&ns.full(), file).resolve(&self.classes, name)
     }
 
+    /// Value types a type written in `file` (namespace `ns`) may denote; same
+    /// resolution as [`TypeIndex::classes_for`]. Empty: unresolved, or no
+    /// positive type (`not T`, restrictions).
+    pub fn values_for(&self, ns: &QualifiedName, file: &OntologyFile, t: &TypeRef) -> Vec<ValueType> {
+        Scope::new(&ns.full(), file).values(&self.classes, t)
+    }
+
     /// Fully qualified name of a class.
     pub fn class_name(&self, id: ClassId) -> &str {
         &self.classes.full[id as usize]
@@ -392,11 +399,52 @@ impl TypeIndex {
     /// The reified property whose link `p`'s edges have: `p` itself, or the
     /// reified property `p` is `inverse of` (the pair shares one link; the
     /// first by name if several). `None` for a property without links.
+    /// Follows `inverse of` only. Fact edges use [`Self::edge_link`] (follows `sub`).
     pub fn link_owner(&self, p: PropId) -> Option<PropId> {
         if self.reified.contains_key(&p) {
             return Some(p);
         }
         self.inverses(p).filter(|q| self.reified.contains_key(q)).min_by_key(|&q| self.prop_name(q))
+    }
+
+    /// `p`'s `sub` ancestors: depth first, declared order, cycle-safe, `p`
+    /// excluded. No `inverse of`.
+    fn sub_ancestors(&self, p: PropId) -> Vec<PropId> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::from([p]);
+        let mut stack: Vec<PropId> = self.supers(p).iter().rev().copied().collect();
+        while let Some(q) = stack.pop() {
+            if seen.insert(q) {
+                out.push(q);
+                stack.extend(self.supers(q).iter().rev().copied());
+            }
+        }
+        out
+    }
+
+    /// The reified property whose link `p`'s fact edges use: `p` if reified,
+    /// else its first reified `sub` ancestor (declared order, depth first,
+    /// cycles stop). Does not follow `inverse of`: that is [`Self::link_owner`],
+    /// used by S034/S035 and query brackets. Two rules on purpose; see clarification.md.
+    // ponytail: first reified ancestor gives the 1.1 roles; several reified parents share one link node
+    pub fn edge_link(&self, p: PropId) -> Option<PropId> {
+        if self.reified.contains_key(&p) {
+            return Some(p);
+        }
+        self.sub_ancestors(p).into_iter().find(|a| self.reified.contains_key(a))
+    }
+
+    /// The annotations a fact edge of `p` may / must carry, with the property
+    /// declaring each: `p`'s own, then each `sub` ancestor's (see
+    /// [`Self::sub_ancestors`]). Unlike [`Self::effective_annotations`],
+    /// `inverse of` partners are left out: an edge `s p o` does not carry the
+    /// annotations of a partner's `o q s`.
+    pub fn edge_annotations(&self, p: PropId) -> Vec<(PropId, &EdgeAnnotation)> {
+        std::iter::once(p)
+            .chain(self.sub_ancestors(p))
+            .filter_map(|q| self.reified.get(&q).map(|r| (q, r)))
+            .flat_map(|(q, r)| r.annotations.iter().map(move |a| (q, a)))
+            .collect()
     }
 
     /// The annotations `p`'s links carry, with the reified property declaring
@@ -713,16 +761,27 @@ fn merge(
     }
 }
 
-/// Transitive parents of `c`, excluding `c` itself (cycle-safe).
-fn ancestors(c: ClassId, parents: &[Vec<ClassId>]) -> HashSet<ClassId> {
+/// Nodes reachable from `start` over at least one edge, in any order. Contains
+/// `start` iff `start` lies on a cycle. Visits each node once: O(V+E).
+pub(crate) fn reachable<'a, T: Copy + Eq + std::hash::Hash + 'a>(
+    start: T,
+    next: impl Fn(T) -> &'a [T],
+) -> HashSet<T> {
     let mut seen = HashSet::new();
-    let mut stack = parents[c as usize].clone();
+    let mut stack = next(start).to_vec();
     while let Some(p) = stack.pop() {
-        if p != c && seen.insert(p) {
-            stack.extend(&parents[p as usize]);
+        if seen.insert(p) {
+            stack.extend_from_slice(next(p));
         }
     }
     seen
+}
+
+/// Transitive parents of `c`, excluding `c` itself (cycle-safe).
+fn ancestors(c: ClassId, parents: &[Vec<ClassId>]) -> HashSet<ClassId> {
+    let mut s = reachable(c, |n| parents[n as usize].as_slice());
+    s.remove(&c);
+    s
 }
 
 #[cfg(test)]

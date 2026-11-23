@@ -349,9 +349,9 @@ fn expand_alias(name: &QualifiedName, file: &OntologyFile) -> Option<QualifiedNa
 
 /// Whether `resolve_type_ref` alone decides `written`: a use of a file-scoped
 /// alias (a bad target is reported once, on the alias line) or a name in a
-/// direct import's namespace (S012 when the import does not define it). The
-/// fact and mapping type checks in `validate` skip these so they never
-/// contradict or repeat this pass.
+/// direct import's namespace (S012 when the import does not define it). Other
+/// checks over the same names skip these so they never contradict or repeat
+/// this pass.
 pub(crate) fn decided_by_alias_or_import(
     written: &QualifiedName,
     file: &OntologyFile,

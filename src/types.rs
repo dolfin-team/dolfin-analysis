@@ -9,13 +9,14 @@
 //!   filler that is a fact or a member of an enum on p's value side gets a
 //!   quick fix inserting `= ` (`with p: = X`).
 //! - **S005** A property domain is not a concept.
-//! - **S006** A cardinality range has `min > max`.
+//! - **S052** A cardinality range has `min > max`.
 //! - **S004** The `p` of a `with p: …` restriction is not a declared property.
 //! - **S004** / **S008** A `with p: > v` comparison on an object property, an
 //!   inverse, or with a value that does not fit `p` ([`check_compare`]).
 //! - **S043** (info) A `with p: > v` OWL cannot express (a quantity, `!=`).
-//! - **S014** A property domain or range given twice (one-line form + body
-//!   line, or two body lines).
+//! - **S014** A property domain or range given twice with different types
+//!   (one-line form + body line, or two body lines); **S014w** (warning) the
+//!   same type restated.
 //! - **S019** Two `has` fields of the same name (one property) giving
 //!   different `@iri_name <IRI>`.
 //! - **S045** `now()` compared with a value that is not a date, time or
@@ -342,32 +343,69 @@ fn check_field_iris_agree(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
     }
 }
 
-/// **S014**: each `domain` / `range` line after the side's first mention
-/// (the one-line `D -> R` comes first) is reported on that line.
+/// **S014** / **S014w**: each `domain` / `range` line after the side's first
+/// mention (the one-line `D -> R` comes first) is compared with that first
+/// mention: the same type is a warning (S014w), another type an error (S014).
 fn check_sides_given_once(p: &PropertyDef, diags: &mut Vec<Diagnostic>) {
     for side in ["domain", "range"] {
-        let mut given = if side == "domain" { p.domain.is_some() } else { p.range.is_some() };
+        let mut first = if side == "domain" { p.domain.as_ref() } else { p.range.as_ref() };
         for axiom in &p.axioms {
-            let is_side = match axiom {
-                PropertyAxiom::Domain { .. } => side == "domain",
-                PropertyAxiom::Range { .. } => side == "range",
-                _ => false,
+            let type_ref = match axiom {
+                PropertyAxiom::Domain { type_ref, .. } if side == "domain" => type_ref,
+                PropertyAxiom::Range { type_ref, .. } if side == "range" => type_ref,
+                _ => continue,
             };
-            if !is_side {
+            let Some(f) = first else {
+                first = Some(type_ref);
                 continue;
-            }
-            if given {
-                diags.push(
-                    DiagnosticBuilder::error(
-                        DiagnosticCode::DUPLICATE_PROPERTY_SIDE,
-                        format!("the {side} of property `{}` is already given", p.name.get()),
-                    )
-                    .span_opt(axiom.span().map(Into::into))
-                    .build(),
-                );
-            }
-            given = true;
+            };
+            let name = p.name.get();
+            let d = if same_type(f, type_ref) {
+                DiagnosticBuilder::warning(
+                    DiagnosticCode::DUPLICATE_PROPERTY_SIDE_SAME,
+                    format!("the {side} of property `{name}` is already given"),
+                )
+            } else {
+                DiagnosticBuilder::error(
+                    DiagnosticCode::DUPLICATE_PROPERTY_SIDE,
+                    format!("the {side} of property `{name}` conflicts with itself"),
+                )
+            };
+            diags.push(d.span_opt(axiom.span().map(Into::into)).build());
         }
+    }
+}
+
+/// Structural equality of two type expressions, ignoring spans (`TypeRef`'s
+/// derived `PartialEq` compares them). Names compare as `QualifiedName`
+/// does: `ex:A` and `ex.A` differ, so a real conflict is never a warning.
+// ponytail: union/intersection operand order counts, `(A or B)` != `(B or A)` (S014);
+// `with p: = <reference/block/list>` values print via Debug (spans) so never match.
+fn same_type(a: &TypeRef, b: &TypeRef) -> bool {
+    use TypeRef::*;
+    match (a, b) {
+        (Named { name: x, .. }, Named { name: y, .. }) => x == y,
+        (Primitive { kind: x, .. }, Primitive { kind: y, .. }) => x == y,
+        (Union { members: x, .. }, Union { members: y, .. })
+        | (Intersection { members: x, .. }, Intersection { members: y, .. }) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_type(p, q))
+        }
+        (Complement { inner: x, .. }, Complement { inner: y, .. }) => same_type(x, y),
+        (
+            Restriction { property: p, inverse: i, filler: f, .. },
+            Restriction { property: q, inverse: j, filler: g, .. },
+        ) => p == q && i == j && match (f, g) {
+            (RestrictionFiller::Some { class: x }, RestrictionFiller::Some { class: y })
+            | (RestrictionFiller::Only { class: x }, RestrictionFiller::Only { class: y }) => same_type(x, y),
+            (
+                RestrictionFiller::Count { cardinality: m, class: x },
+                RestrictionFiller::Count { cardinality: n, class: y },
+            ) => m.to_string() == n.to_string() && same_type(x, y),
+            // `= x` / `> v`: Display prints names and literals without spans.
+            (f, g) if f.class().is_none() && g.class().is_none() => f.to_string() == g.to_string(),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -380,7 +418,7 @@ fn check_cardinality(card: &Cardinality, span: Option<Span>, diags: &mut Vec<Dia
         && min > max {
             diags.push(
                 DiagnosticBuilder::error(
-                    DiagnosticCode::Semantic(6),
+                    DiagnosticCode::INVALID_CARDINALITY,
                     format!("invalid cardinality range {min}..{max}: min must be ≤ max"),
                 )
                 .span_opt(span.map(Into::into))
@@ -391,7 +429,7 @@ fn check_cardinality(card: &Cardinality, span: Option<Span>, diags: &mut Vec<Dia
 
 /// **S049** — one error per concept of `file` that can have no instance, at
 /// its name. A concept empty only through an empty superconcept is left to
-/// that root. A min > max on one line is S006's, so not repeated here.
+/// that root. A min > max on one line is S052's, so not repeated here.
 // ponytail: no gate (property sides in other files constrain a concept too),
 // so this may build the TypeIndex when no other check did; validate_facts
 // builds its own too. Cache it (index.rs `type_index`) if profiles show it.
@@ -421,7 +459,7 @@ fn check_unsatisfiable(
                 let lo = bound_span(ti, file, index, *min_from, *prop, |lo, _| lo == *min);
                 let hi = bound_span(ti, file, index, *max_from, *prop, |_, hi| hi == Some(*max));
                 if lo.is_some() && lo == hi {
-                    continue; // one declaration: S006
+                    continue; // one declaration: S052
                 }
                 for (s, msg) in [(lo, format!("at least {min} here")), (hi, format!("at most {max} here"))] {
                     if let Some((span, true)) = s {

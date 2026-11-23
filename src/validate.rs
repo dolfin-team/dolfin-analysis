@@ -4,7 +4,7 @@
 //!
 //! - **S001** Unresolved type reference
 //! - **S002** Duplicate declaration name within the same file
-//! - **S003** Circular inheritance (`concept A sub A`)
+//! - **S003** Circular inheritance (a concept that is its own ancestor through `sub`)
 //! - **S004** Unknown property reference in a query, rule, or fact
 //! - **S006** Unbound variable in a rule `then` block (not bound by `match`)
 //! - **S008** Dimension mismatch: error on a fact value, warning on a query
@@ -17,10 +17,12 @@
 //! - **S031** Rule that only restates a `symmetric` / `transitive` / `inverse of`
 //!   axiom (warning + delete fix; hint to enable OWL when OWL is off)
 //! - **S033** `inverse of` pair where both properties have `has` annotation lines
-//! - **S034** `transitive` on a reified property (`has` lines / `via`)
+//! - **S034** `transitive` on a reified property (`has` lines / `via`): error if a
+//!   required annotation (own or inherited), else warning
 //! - **S035** `reflexive` on a reified property with a required annotation
 //! - **S036** `symmetric` property whose domain and range cardinalities differ (warning)
-//! - **S037** `sub r` on a non-reified property, `r` reified with a required annotation
+//! - **S037** `p sub q` where p's domain or range is not q's or narrower (classes: equal or
+//!   subclass; datatypes: equal)
 //! - **S038** Annotated fact edge `p x [q v]`, or pattern bracket `?s p ?o [q ?v]` in a
 //!   query / rule `match:`, that does not fit reified property `p`
 //! - **S039** `symmetric` reified property whose domain and range differ (warning)
@@ -31,14 +33,11 @@
 //!   inferred (plus a no-self-loop note for a top-level `q*` without a self-loop domain)
 //! - **S049** Fact typed with a concept that can have no instance (concept side in `types.rs`)
 
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern as FuzzyPattern};
-use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use dolfin_units::UnitRegistry;
-use dolfin_diagnostic::{edit_distance, fuzzy_max_distance, Diagnostic, DiagnosticBuilder, DiagnosticCode, FixSuggestion};
+use dolfin_diagnostic::{did_you_mean, edit_distance, fuzzy_max_distance, fuzzy_ranked, Diagnostic, DiagnosticBuilder, DiagnosticCode, FixSuggestion};
 use rowl::{
     Constraint, ConstraintBlock, Declaration, Expr, FactAssertion, FactValue,
     Literal, Object, OntologyFile, Pattern, PropertyPattern, QualifiedName, QueryArg, QueryClause,
@@ -440,9 +439,10 @@ fn check_property_equivalence(file: &OntologyFile, diags: &mut Vec<Diagnostic>) 
 }
 
 fn check_circular(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
-    let mut parents: HashMap<&str, Vec<String>> = HashMap::new();
-    for decl in &file.declarations {
-        if let Declaration::Concept(c) = decl {
+    let concepts = file.concepts_as_ref();
+    let full: Vec<(&str, Vec<String>)> = concepts
+        .iter()
+        .map(|c| {
             let ps = c
                 .parents
                 .iter()
@@ -451,41 +451,32 @@ fn check_circular(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
                     _ => None,
                 })
                 .collect();
-            parents.insert(c.name.get().as_str(), ps);
+            (c.name.get().as_str(), ps)
+        })
+        .collect();
+    let parents: HashMap<&str, Vec<&str>> = full
+        .iter()
+        .map(|(n, ps)| (*n, ps.iter().map(String::as_str).collect()))
+        .collect();
+    // ponytail: one walk per concept, O(V·(V+E)); one Tarjan SCC pass if packages get huge.
+    let mut seen = HashSet::new();
+    for c in concepts {
+        let start = c.name.get().as_str();
+        if !seen.insert(start) {
+            continue; // duplicate name: S002 already
         }
-    }
-
-    for &start in parents.keys() {
-        let mut visited = HashSet::new();
-        let mut stack = vec![start];
-        while let Some(node) = stack.pop() {
-            if !visited.insert(node) {
-                if node == start {
-                    let span = file.declarations.iter().find_map(|d| {
-                        if let Declaration::Concept(c) = d {
-                            if c.name.get().as_str() == start {
-                                c.span
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    });
-                    diags.push(
-                        DiagnosticBuilder::error(
-                            DiagnosticCode::CIRCULAR_INHERITANCE,
-                            format!("concept `{start}` has circular inheritance"),
-                        )
-                        .span_opt(span.map(Into::into))
-                        .build(),
-                    );
-                }
-                break;
-            }
-            if let Some(ps) = parents.get(node) {
-                stack.extend(ps.iter().map(String::as_str));
-            }
+        let on_cycle =
+            crate::infer::reachable(start, |n| parents.get(n).map(Vec::as_slice).unwrap_or(&[]))
+                .contains(start);
+        if on_cycle {
+            diags.push(
+                DiagnosticBuilder::error(
+                    DiagnosticCode::CIRCULAR_INHERITANCE,
+                    format!("concept `{start}` has circular inheritance"),
+                )
+                .span_opt(c.span.map(Into::into))
+                .build(),
+            );
         }
     }
 }
@@ -515,23 +506,9 @@ fn validate_facts(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diag
         check_fact_satisfiable(f, file, &types, &empty, diags);
         check_edge_annotations(f, file, &types, diags);
 
-        // §7.1 — each type name must resolve to a known concept.
-        for type_qn in &f.types {
-            if crate::resolve::decided_by_alias_or_import(type_qn, file, index) {
-                continue;
-            }
-            let name = type_qn.last();
-            if index.get(&name).is_none() && index.get(&type_qn.full()).is_none() {
-                diags.push(
-                    DiagnosticBuilder::error(
-                        DiagnosticCode::UNRESOLVED_TYPE,
-                        format!("unknown type `{}` in fact `{}`", name, f.id),
-                    )
-                    .span_opt(type_qn.span.map(Into::into))
-                    .build(),
-                );
-            }
-        }
+        // Fact types: S001 / S012 come from check_unresolved (resolve::resolve_fact).
+        // TODO: the declare-concept quick fix still lives in lint
+        // `semantic/unresolved-type` (+ `lint_covers`); move it into S001 later.
 
         // §8 — forward/unknown fact references (`:name` with no qualifier)
         // and unknown property names (S004).
@@ -713,15 +690,16 @@ fn check_owl_off(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diagn
     }
 }
 
-/// **S033–S037, S039** — static checks on reified properties (`has` lines / `via`);
-/// S036 applies to every symmetric property.
+/// **S033–S036, S039** — static checks on reified properties (`has` lines / `via`);
+/// S036 applies to every symmetric property. **S037** — `p sub q` where p's
+/// domain or range is not q's or narrower, on every property and concept field.
 fn check_reified_properties(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Diagnostic>) {
     use rowl::PropertyAxiom;
     let props: Vec<&rowl::PropertyDef> =
         file.declarations.iter().filter_map(|d| if let Declaration::Property(p) = d { Some(p) } else { None }).collect();
     let has_sub = |axs: &[PropertyAxiom]| axs.iter().any(|a| matches!(a, PropertyAxiom::Sub { .. }));
     let sites = sub_sites(file);
-    if props.iter().all(|p| p.axioms.is_empty()) && !sites.iter().any(|(_, axs, _)| has_sub(axs)) {
+    if props.iter().all(|p| p.axioms.is_empty()) && !sites.iter().any(|s| has_sub(s.axioms)) {
         return;
     }
     let types = index.type_index();
@@ -741,23 +719,17 @@ fn check_reified_properties(file: &OntologyFile, index: &SymbolIndex, diags: &mu
     let error = |code, msg: String, help: &str, a: &PropertyAxiom| {
         DiagnosticBuilder::error(code, msg).help(help).span_opt(a.span().map(Into::into)).build()
     };
+    // Why `p` (link owner `owner`) needs annotation `q` from `origin`; shared by S034 / S035.
+    let required_what = |p: &rowl::PropertyDef, owner: crate::infer::PropId, origin: crate::infer::PropId, q: &str| {
+        if origin == owner && p.is_reified() {
+            format!("its annotation `{q}` is required")
+        } else {
+            format!("it inherits required annotation `{q}` from `{}`", types.prop_name(origin))
+        }
+    };
 
-    for (name, axioms, owner_reified) in sites {
-        if owner_reified {
-            continue;
-        }
-        for a in axioms {
-            let PropertyAxiom::Sub { property, .. } = a else { continue };
-            if let Some((r, info)) = reified(property).into_iter().find(|(_, r)| r.required_annotation.is_some()) {
-                let q = info.required_annotation.unwrap_or_default();
-                diags.push(error(
-                    DiagnosticCode::SUB_OF_REIFIED,
-                    format!("`{name}` is a sub-property of `{r}`, which requires annotation `{q}`: its links would have no `{q}`"),
-                    "reify it with the same `has` lines, or make the annotation `optional`",
-                    a,
-                ));
-            }
-        }
+    for site in sites {
+        check_sub_sides(&site, file, &types, &ns, &error, diags);
     }
 
     for p in props {
@@ -775,8 +747,10 @@ fn check_reified_properties(file: &OntologyFile, index: &SymbolIndex, diags: &mu
                     }
                 }
                 // Both gated on the link `p`'s edges have: its own, or the
-                // reified property it is `inverse of`. A plain `sub r` of a
-                // reified `r` has no links (S037 covers a required annotation).
+                // reified property it is `inverse of` (`link_owner`). A plain
+                // `p sub r` has no own link here, so S034/S035 stay silent for
+                // it; inherited required annotations on implied edges are an
+                // open follow-up (see clarification.md).
                 PropertyAxiom::Transitive { .. } => {
                     let Some(owner) = link_owner(name) else { continue };
                     let why = if p.is_reified() {
@@ -784,22 +758,36 @@ fn check_reified_properties(file: &OntologyFile, index: &SymbolIndex, diags: &mu
                     } else {
                         format!("the inverse of reified `{}` (they share one link)", types.prop_name(owner))
                     };
-                    diags.push(error(
-                        DiagnosticCode::REIFIED_TRANSITIVE,
-                        format!("`{name}` is {why}: it cannot be `transitive`, chaining would invent links without annotations"),
-                        "drop `transitive`, or write a rule that builds the chained links with their annotations",
-                        a,
-                    ))
+                    // A required annotation (own, `sub`, `inverse of`) makes chained
+                    // links invalid: error. All optional: chained links are merely bare.
+                    let d = if let Some((origin, h)) = types.effective_required(owner) {
+                        let q = &h.name;
+                        let what = required_what(p, owner, origin, q);
+                        error(
+                            DiagnosticCode::REIFIED_TRANSITIVE,
+                            format!("`{name}` is {why} and `transitive`, and {what}: chaining would invent links without `{q}`"),
+                            "drop `transitive`, make the annotation `optional`, or write a rule that builds the chained links with their annotations",
+                            a,
+                        )
+                    } else {
+                        let via_note = match &p.via {
+                            Some(l) if p.has.is_empty() => {
+                                format!(" (`via {l}` carries no annotations, but chained links still get no `{l}` link record)")
+                            }
+                            _ => String::new(),
+                        };
+                        DiagnosticBuilder::warning(DiagnosticCode::REIFIED_TRANSITIVE, format!("`{name}` is {why} and `transitive`{via_note}"))
+                            .help("chained links get no annotations; fine here since all are optional. Drop `transitive` if annotations matter, or write a rule that fills them")
+                            .span_opt(a.span().map(Into::into))
+                            .build()
+                    };
+                    diags.push(d);
                 }
                 PropertyAxiom::Reflexive { .. } => {
                     let Some(owner) = link_owner(name) else { continue };
                     let Some((origin, h)) = types.effective_required(owner) else { continue };
                     let q = &h.name;
-                    let what = if origin == owner && p.is_reified() {
-                        format!("its annotation `{q}` is required")
-                    } else {
-                        format!("it inherits required annotation `{q}` from `{}`", types.prop_name(origin))
-                    };
+                    let what = required_what(p, owner, origin, q);
                     diags.push(error(
                         DiagnosticCode::REIFIED_REFLEXIVE_REQUIRED,
                         format!("`{name}` is reflexive but {what}: the implied `x {name} x` links would have no `{q}`"),
@@ -845,22 +833,149 @@ fn check_reified_properties(file: &OntologyFile, index: &SymbolIndex, diags: &mu
     }
 }
 
-/// `(owner name, axioms, owner is reified)` for every site that can carry
-/// `sub`: standalone properties, their annotation bodies and concept fields.
-/// Only S037 reads annotation bodies: nothing else sees their axioms.
-fn sub_sites(file: &OntologyFile) -> Vec<(&str, &[rowl::PropertyAxiom], bool)> {
+/// One site that can carry `sub`, with the sides S037 compares.
+struct SubSite<'a> {
+    name: &'a str,
+    axioms: &'a [rowl::PropertyAxiom],
+    /// Property sites: written domain. Concept-field sites: `None`.
+    domain: Option<&'a rowl::TypeRef>,
+    /// Concept-field sites: the owning concept (the domain). Property sites: `None`.
+    owner_concept: Option<&'a str>,
+    range: Option<&'a rowl::TypeRef>,
+}
+
+/// Every [`SubSite`]: standalone properties and concept fields. Annotation
+/// bodies carry no `sub` site: an annotation's subject is the link node,
+/// which has no class, and infer never records an annotation body's `sub`:
+/// nothing to compare.
+fn sub_sites(file: &OntologyFile) -> Vec<SubSite<'_>> {
     let mut out = Vec::new();
     for decl in &file.declarations {
         match decl {
-            Declaration::Property(p) => {
-                out.push((p.name.get().as_str(), &p.axioms[..], p.is_reified()));
-                out.extend(p.has.iter().map(|h| (h.name.as_str(), &h.axioms[..], false)));
-            }
-            Declaration::Concept(c) => out.extend(c.has_declarations.iter().map(|h| (h.name.as_str(), &h.axioms[..], false))),
+            // Same `.next()` as infer's pass 2.
+            Declaration::Property(p) => out.push(SubSite {
+                name: p.name.get().as_str(),
+                axioms: &p.axioms,
+                domain: p.domains().next(),
+                owner_concept: None,
+                range: p.ranges().next(),
+            }),
+            Declaration::Concept(c) => out.extend(c.has_declarations.iter().map(|h| SubSite {
+                name: h.name.as_str(),
+                axioms: &h.axioms,
+                domain: None,
+                owner_concept: Some(c.name.get().as_str()),
+                range: Some(&h.type_ref),
+            })),
             _ => {}
         }
     }
     out
+}
+
+/// **S037** on the `sub q` axioms of one site: `p`'s written domain and range
+/// against `q`'s declared ones (see [`side_within`]). One error per axiom.
+fn check_sub_sides(
+    site: &SubSite,
+    file: &OntologyFile,
+    types: &crate::infer::TypeIndex,
+    ns: &QualifiedName,
+    error: &dyn Fn(DiagnosticCode, String, &str, &rowl::PropertyAxiom) -> Diagnostic,
+    diags: &mut Vec<Diagnostic>,
+) {
+    use crate::infer::ValueType;
+    // A written side as value types. `None`: cannot judge (unresolved, or an
+    // intersection / `not` / restriction infer only approximates), skip it.
+    // `Some(vec![])`: no side written, unconstrained.
+    let written = |t: Option<&rowl::TypeRef>| -> Option<Vec<ValueType>> {
+        let Some(t) = t else { return Some(Vec::new()) };
+        let vs = if exact_type(t) { types.values_for(ns, file, t) } else { Vec::new() };
+        (!vs.is_empty()).then_some(vs)
+    };
+    let domain = match site.owner_concept {
+        Some(c) => {
+            let ids = types.classes_for(ns, file, &QualifiedName::from_single(c.to_owned()));
+            (!ids.is_empty()).then(|| ids.into_iter().map(ValueType::Class).collect())
+        }
+        None => written(site.domain),
+    };
+    let range = written(site.range);
+    let show = |vs: &[ValueType]| -> String {
+        if vs.is_empty() {
+            return "none".to_owned();
+        }
+        vs.iter()
+            .map(|v| match v {
+                ValueType::Class(c) => types.display_name(*c),
+                ValueType::Primitive(k) => k.to_string(),
+                ValueType::Quantity(q) => (*q).to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(" or ")
+    };
+    for a in site.axioms {
+        let rowl::PropertyAxiom::Sub { property, .. } = a else { continue };
+        // Unresolved: S004's job, no false positive.
+        let qs = types.props_for(ns, file, property);
+        // The failing sides of `p` against candidate `q`: (side, p's types, q's types).
+        let failing = |q: crate::infer::PropId| {
+            let q_domain: Vec<ValueType> = types.domain(q).iter().copied().map(ValueType::Class).collect();
+            let q_range = types.range(q).to_vec();
+            [("domain", &domain, q_domain), ("range", &range, q_range)]
+                .into_iter()
+                .filter_map(|(side, p, q)| p.as_ref().filter(|p| !side_within(types, p, &q)).map(|p| (side, p.clone(), q)))
+                .collect::<Vec<_>>()
+        };
+        // Ambiguous parent: benefit of the doubt (any candidate that fits
+        // clears it); the ambiguity itself is reported elsewhere.
+        let mut checked: Vec<_> = qs.iter().map(|&q| (q, failing(q))).collect();
+        if checked.is_empty() || checked.iter().any(|(_, f)| f.is_empty()) {
+            continue;
+        }
+        checked.sort_by_key(|(q, _)| types.prop_name(*q));
+        let (q, fails) = &checked[0];
+        let parts: Vec<String> = fails
+            .iter()
+            .map(|(side, pt, qt)| format!("its {side} `{}` is not `{}` or narrower", show(pt), show(qt)))
+            .collect();
+        diags.push(error(
+            DiagnosticCode::SUB_DOMAIN_RANGE,
+            format!("`{}` is a sub-property of `{}`, but {}", site.name, types.prop_name(*q), parts.join(", and ")),
+            "a sub-property narrows both sides: use the parent's type or a subclass of it (datatypes must be equal), or drop the `sub`",
+            a,
+        ));
+    }
+}
+
+/// Whether infer resolves `t` exactly: a name, a datatype, or a union of
+/// those. Intersections, `not` and restrictions are only approximated.
+fn exact_type(t: &rowl::TypeRef) -> bool {
+    use rowl::TypeRef;
+    match t {
+        TypeRef::Named { .. } | TypeRef::Primitive { .. } => true,
+        TypeRef::Union { members, .. } => members.iter().all(exact_type),
+        TypeRef::Intersection { .. } | TypeRef::Complement { .. } | TypeRef::Restriction { .. } => false,
+    }
+}
+
+/// S037 rule for one side: `p` (the sub-property's types) is `q`'s or narrower.
+/// - `q` empty (absent, unresolved, or a top class like `owl:Thing`, which
+///   is never registered as a class): always satisfied.
+/// - `p` empty but `q` not: `p` is wider.
+/// - else every `p` member equals, or is a subclass of, some `q` member.
+///   Quantities compare case-insensitively; datatypes are equal only (no
+///   hierarchy); a class never fits a datatype.
+fn side_within(types: &crate::infer::TypeIndex, p: &[crate::infer::ValueType], q: &[crate::infer::ValueType]) -> bool {
+    use crate::infer::ValueType;
+    q.is_empty()
+        || (!p.is_empty()
+            && p.iter().all(|t| {
+                q.iter().any(|u| match (t, u) {
+                    (ValueType::Class(a), ValueType::Class(b)) => a == b || types.superclasses(*a).contains(b),
+                    (ValueType::Quantity(a), ValueType::Quantity(b)) => a.eq_ignore_ascii_case(b),
+                    (a, b) => a == b,
+                })
+            }))
 }
 
 /// **S031** — a rule whose whole body is one of
@@ -1201,7 +1316,8 @@ fn check_list_shape(
 }
 
 /// **S038** — the annotated edges `p x [q v]` on a fact's direct lines,
-/// against reified property `p` (its `has` lines). A plain edge `p x` needs
+/// against the own and inherited (`sub` parents) annotations of `p` (see
+/// `TypeIndex::edge_link` / `edge_annotations`). A plain edge `p x` needs
 /// every annotation optional.
 fn check_edge_annotations(
     f: &rowl::ast::FactDef,
@@ -1213,7 +1329,7 @@ fn check_edge_annotations(
     for a in &f.assertions {
         let FactAssertion::Property { property, values, .. } = a else { continue };
         let props = types.props_for(&ns, file, property);
-        let links: Vec<_> = props.iter().filter_map(|&p| types.reified(p)).collect();
+        let links: Vec<_> = props.iter().copied().filter(|&p| types.edge_link(p).is_some()).collect();
         let p = property.last();
         match links[..] {
             // Unknown property: S004 reports it.
@@ -1226,9 +1342,10 @@ fn check_edge_annotations(
                     }
                 }
             }
-            [link] => {
+            [pid] => {
+                let anns = types.edge_annotations(pid);
                 for v in values {
-                    check_edge(&p, link, v, types, diags);
+                    check_edge(&p, &anns, v, types, diags);
                 }
             }
             // ponytail: several reified properties under one name; checked
@@ -1238,23 +1355,23 @@ fn check_edge_annotations(
     }
 }
 
-/// One value of reified property `p` (see [`check_edge_annotations`]).
+/// One value of property `p` with link annotations `anns` (see [`check_edge_annotations`]).
 fn check_edge(
     p: &str,
-    link: &crate::infer::Reified,
+    anns: &[(crate::infer::PropId, &crate::infer::EdgeAnnotation)],
     v: &FactValue,
     types: &crate::infer::TypeIndex,
     diags: &mut Vec<Diagnostic>,
 ) {
     let FactValue::Annotated { target, annotations, span } = v else {
-        if let Some(q) = link.annotations.iter().find(|a| a.min > 0) {
+        if let Some((_, q)) = anns.iter().find(|(_, a)| a.min > 0) {
             let x = edge_target_text(v);
             let msg = format!("`{p}` has required annotations: write `{p} {x} [{} …]`", q.name);
             diags.push(edge_annotation_error(msg, v.span()));
         }
         return;
     };
-    let declared = || link.annotations.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+    let declared = || anns.iter().map(|(_, a)| a.name.as_str()).collect::<Vec<_>>().join(", ");
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for a in annotations {
         let FactAssertion::Property { property, values, span: line } = a else {
@@ -1264,7 +1381,7 @@ fn check_edge(
             continue;
         };
         let name = property.last();
-        let Some(ann) = link.annotations.iter().find(|x| x.name == name) else {
+        let Some((_, ann)) = anns.iter().find(|(_, x)| x.name == name) else {
             let msg = dolfin_query::unknown_annotation_msg(&name, p, &declared());
             diags.push(edge_annotation_error(msg, property.span.or(*line)));
             continue;
@@ -1278,7 +1395,7 @@ fn check_edge(
             }
         }
     }
-    for ann in &link.annotations {
+    for (_, ann) in anns {
         let n = counts.get(ann.name.as_str()).copied().unwrap_or(0);
         if n < ann.min {
             let x = edge_target_text(target);
@@ -1324,6 +1441,8 @@ fn check_pattern_annotations(
     // ponytail: one TypeIndex per bracket; share one per file if brackets get common.
     let types = index.type_index();
     let props = types.props_for(&QualifiedName::default(), file, property);
+    // `link_owner` (follows `inverse of`), not `edge_link` (follows `sub`):
+    // a plain `p sub r` bracket stays "not reified". Known gap, see clarification.md.
     let owners: Vec<_> = props.iter().filter(|&&p| types.link_owner(p).is_some()).copied().collect();
     let p = property.full();
     let pid = match owners[..] {
@@ -1407,29 +1526,8 @@ fn validate_mappings(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<D
             let subject = template.subject.to_string();
             let ctx = format!("mapping template `{}`", subject);
 
-            for type_qn in &template.types {
-                // `a transit:Stop` names a type in an external vocabulary —
-                // there is no local declaration to find and its absence is not
-                // an error. Same reading as `resolve::resolve_type_ref`, which
-                // marks prefixed references resolved on sight, and as
-                // `check_property_qname` below. (The spec §10 example is
-                // exactly this shape.)
-                if type_qn.is_prefixed || crate::resolve::decided_by_alias_or_import(type_qn, file, index) {
-                    continue;
-                }
-                let name = type_qn.last();
-                if index.get(&name).is_none() && index.get(&type_qn.full()).is_none() {
-                    diags.push(
-                        DiagnosticBuilder::error(
-                            DiagnosticCode::UNRESOLVED_TYPE,
-                            format!("unknown type `{}` in {}", name, ctx),
-                        )
-                        .span_opt(type_qn.span.map(Into::into))
-                        .build(),
-                    );
-                }
-            }
-
+            // Template types: S001 / S012 come from check_unresolved
+            // (resolve::resolve_mapping).
             check_mapping_assertions(&template.assertions, &fact_ids, index, file, &ctx, diags);
         }
     }
@@ -1478,11 +1576,13 @@ fn validate_exports(file: &OntologyFile, index: &SymbolIndex, diags: &mut Vec<Di
                             None => dolfin_query::result_columns(def, &index.query_defs().collect::<Vec<_>>()).ok(),
                         }),
                         _ => {
-                            diags.push(err(
+                            let b = DiagnosticBuilder::error(
                                 DiagnosticCode::EXPORT_UNKNOWN_QUERY,
                                 format!("`{}` is not a query of this package or its imports", q.full()),
-                                q.span.or(e.source_span),
-                            ));
+                            )
+                            .span_opt(q.span.or(e.source_span).or(e.span).map(Into::into));
+                            // fix on the name only: `source_span` covers the whole `from …` line
+                            diags.push(with_name_suggestion(b, q.span, suggest_query(&q.last(), index)).build());
                             None
                         }
                     }
@@ -2248,59 +2348,43 @@ pub(crate) fn check_property_qname(
             }
         }
     }
-    let mut builder = DiagnosticBuilder::error(
+    let builder = DiagnosticBuilder::error(
         DiagnosticCode::UNKNOWN_PROPERTY,
         format!("unknown property `{}` in {}", name, ctx),
     )
     .span_opt(property.span.map(Into::into));
-    if let Some(suggestion) = suggest_property(&name, index) {
-        builder = builder.help(format!("did you mean `{}`?", suggestion));
-        if let Some(span) = property.span {
-            builder = builder.fix(FixSuggestion::single(
-                format!("Replace with `{}`", suggestion),
-                span.into(),
-                suggestion,
-            ));
-        }
-    }
-    diags.push(builder.build());
+    diags.push(with_name_suggestion(builder, property.span, suggest_property(&name, index)).build());
     Some(diags.len() - 1)
 }
 
-/// Find the closest known property name to `name`, for a "did you mean …?"
-/// hint. Mirrors concept/type suggestions by using the same nucleo fuzzy
-/// matcher as the primary signal (catches dropped chars, prefixes, reordered
-/// words), then falls back to a bounded edit-distance pass so transposition typos
-/// like `wieght` → `weight` — which nucleo's subsequence match misses — still
-/// surface. Returns `None` when nothing is close on either signal.
+/// Closest candidate to `name` (shared nucleo + edit-distance matcher, see
+/// [`fuzzy_ranked`]), never `name` itself; `None` when nothing is close.
+fn closest_name<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    fuzzy_ranked(name, candidates.into_iter().filter(|c| *c != name)).first().map(|s| (*s).to_owned())
+}
+
+/// Closest known property name to `name`, for S004's "did you mean …?".
 fn suggest_property(name: &str, index: &SymbolIndex) -> Option<String> {
-    let candidates = index.property_names();
+    closest_name(name, index.property_names())
+}
 
-    let mut matcher = Matcher::new(Config::DEFAULT);
-    let pattern = FuzzyPattern::parse(name, CaseMatching::Ignore, Normalization::Smart);
-    let mut buf = Vec::new();
-    let fuzzy = candidates
-        .iter()
-        .filter_map(|cand| {
-            let haystack = Utf32Str::new(cand, &mut buf);
-            pattern.score(haystack, &mut matcher).map(|score| (score, *cand))
-        })
-        // Highest fuzzy score wins; tie-break toward the shorter candidate.
-        .max_by_key(|(score, cand)| (*score, Reverse(cand.len())))
-        .map(|(_, cand)| cand.to_owned());
-    if fuzzy.is_some() {
-        return fuzzy;
+/// Closest query name to `name`, for S021's "did you mean …?". Local queries
+/// only: imports (`ImportedOntology`) carry no query names, and prefixed or
+/// alias references never reach S021.
+fn suggest_query(name: &str, index: &SymbolIndex) -> Option<String> {
+    closest_name(name, index.query_defs().map(|d| d.name.as_str()))
+}
+
+/// Attach the "did you mean" help and its replace quick-fix (when the name
+/// has a span) to `builder`. Shared by S004 and S021.
+fn with_name_suggestion(mut builder: DiagnosticBuilder, span: Option<rowl::error::Span>, suggestion: Option<String>) -> DiagnosticBuilder {
+    if let Some(s) = suggestion {
+        builder = builder.help(did_you_mean(&s));
+        if let Some(span) = span {
+            builder = builder.fix(FixSuggestion::single(format!("Replace with `{s}`"), span.into(), s));
+        }
     }
-
-    // Fallback: allow at most a third of the typed name (min 1) to differ,
-    // capped at 3 edits. Covers transpositions nucleo cannot subsequence-match.
-    let max_dist = (name.chars().count() / 3).clamp(1, 3);
-    candidates
-        .into_iter()
-        .map(|cand| (cand, edit_distance(name, cand)))
-        .filter(|(_, d)| *d <= max_dist)
-        .min_by_key(|(cand, d)| (*d, cand.len()))
-        .map(|(cand, _)| cand.to_owned())
+    builder
 }
 
 // ── Re-export for downstream crates that still import from here ───────────────
@@ -2625,6 +2709,89 @@ query q:
             .into_iter()
             .filter(|d| d.code == DiagnosticCode::UNRESOLVED_TYPE)
             .collect()
+    }
+
+    /// Messages of every S003 (circular inheritance) diagnostic, in output order.
+    fn s003(src: &str) -> Vec<String> {
+        let file = parse(src);
+        let mut diags = Vec::new();
+        check_circular(&file, &mut diags);
+        assert!(diags
+            .iter()
+            .all(|d| d.code == DiagnosticCode::CIRCULAR_INHERITANCE));
+        diags.into_iter().map(|d| d.message).collect()
+    }
+
+    /// The old DFS stopped at the first revisited node (`B`, via `C -> D -> B`)
+    /// and never got back to `A`.
+    #[test]
+    fn s003_acd_example_reports_a() {
+        let m = s003(
+            "concept B\nconcept A:\n  sub B, C\nconcept C:\n  sub A, D\nconcept D:\n  sub B\n",
+        );
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(m[0].contains("`A`") && m[1].contains("`C`"), "{m:?}");
+    }
+
+    #[test]
+    fn s003_self_cycle() {
+        assert_eq!(s003("concept A:\n  sub A\n").len(), 1);
+    }
+
+    #[test]
+    fn s003_two_cycle() {
+        assert_eq!(s003("concept A:\n  sub B\nconcept B:\n  sub A\n").len(), 2);
+    }
+
+    #[test]
+    fn s003_diamond_dag_is_clean() {
+        assert!(s003(
+            "concept T\nconcept L:\n  sub T\nconcept R:\n  sub T\nconcept D:\n  sub L, R\n"
+        )
+        .is_empty());
+        // 30 stacked diamonds: exponential for a backtracking search, instant here.
+        let mut src = String::from("concept D0\n");
+        for i in 1..=30 {
+            let p = i - 1;
+            src += &format!("concept L{i}:\n  sub D{p}\nconcept R{i}:\n  sub D{p}\nconcept D{i}:\n  sub L{i}, R{i}\n");
+        }
+        assert!(s003(&src).is_empty());
+    }
+
+    /// Only members of the cycle are flagged, not concepts that inherit from it.
+    #[test]
+    fn s003_inheriting_from_cycle_not_flagged() {
+        let m = s003("concept A:\n  sub B\nconcept B:\n  sub A\nconcept E:\n  sub A\n");
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(m.iter().all(|x| !x.contains("`E`")), "{m:?}");
+    }
+
+    #[test]
+    fn fact_unknown_type_one_s001() {
+        let v = s001("concept A\nfact x a Ghost\n");
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].message.contains("Ghost"), "{v:?}");
+    }
+
+    #[test]
+    fn fact_qualified_unknown_type_one_s001() {
+        assert_eq!(s001("concept A\nfact x a org.Ghost\n").len(), 1);
+    }
+
+    #[test]
+    fn two_facts_same_unknown_type_two_s001() {
+        assert_eq!(s001("concept A\nfact x a Ghost\nfact y a Ghost\n").len(), 2);
+    }
+
+    /// Fact types now follow the rule of concept parents and mapping types:
+    /// an external prefixed name and a built-in dimension are not S001.
+    #[test]
+    fn fact_dimension_or_external_prefix_no_s001() {
+        assert_eq!(s001("concept A\nfact m a Mass\n").len(), 0);
+        assert_eq!(
+            s001("prefix <http://ex.org/#> as ex\nconcept A\nfact x a ex:Foo\n").len(),
+            0
+        );
     }
 
     #[test]
@@ -3615,11 +3782,12 @@ mapping from <package://stops.csv> as CSV
             .into_iter()
             .filter(|d| d.code == DiagnosticCode::UNRESOLVED_TYPE)
             .collect();
-        assert!(
-            diags.iter().any(|d| d.message.contains("Stpo")),
-            "expected an unresolved-type diagnostic for `Stpo`, got: {:?}",
-            diags
+        assert_eq!(
+            diags.len(),
+            1,
+            "expected one unresolved-type diagnostic for `Stpo`, got: {diags:?}"
         );
+        assert!(diags[0].message.contains("Stpo"), "{diags:?}");
     }
 
     /// The spec §10 example is written entirely against external vocabularies
@@ -3925,7 +4093,9 @@ fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCre
         let diags = with_hr_import("fact bob a org.hr.Ghost\n");
         assert!(diags[0].message.contains("`org.hr.Ghost` is not defined by import"), "{}", diags[0].message);
         let diags = with_hr_import("fact bob a Nope\n");
-        assert!(diags.iter().any(|d| d.code == DiagnosticCode::UNRESOLVED_TYPE && d.message.contains("Nope")), "{diags:?}");
+        let s001: Vec<_> = diags.iter().filter(|d| d.code == DiagnosticCode::UNRESOLVED_TYPE).collect();
+        assert_eq!(s001.len(), 1, "{diags:?}");
+        assert!(s001[0].message.contains("Nope"), "{diags:?}");
         // Mapping `to:` types: an unprefixed alias of an import type.
         let mapping = "prefix org.hr as hr\nalias hr:Employee as Emp\n\
             mapping from <package://e.csv> as CSV\n  map:\n    id as ?id\n  to:\n    fact e:{?id} a Emp\n";
@@ -3953,7 +4123,7 @@ fact alice a hr:Employee\n  hr:worksFor alice\n  is hr:worksFor of alice\n  aCre
     fn apply(src: &str, fix: &FixSuggestion) -> String {
         let mut out = src.to_owned();
         let mut edits: Vec<_> = fix.edits.iter().collect();
-        edits.sort_by_key(|e| Reverse(e.span.start.offset));
+        edits.sort_by_key(|e| std::cmp::Reverse(e.span.start.offset));
         for e in edits {
             assert!(e.file.is_empty(), "same-file edit expected: {e:?}");
             out.replace_range(e.span.start.offset..e.span.end.offset, &e.replacement);
@@ -4202,6 +4372,34 @@ query bulletin:
         // a concept is not a query
         let src = format!("{QUERY}\nexport\n  from query Etudiant\n  to:\n    <export://b.csv> as CSV\n");
         assert_eq!(at(&src, DiagnosticCode::EXPORT_UNKNOWN_QUERY), vec!["Etudiant"]);
+    }
+
+    fn s021(src: &str) -> Vec<Diagnostic> {
+        diags(src).into_iter().filter(|d| d.code == DiagnosticCode::EXPORT_UNKNOWN_QUERY).collect()
+    }
+
+    #[test]
+    fn unknown_query_s021_suggests_close_query() {
+        let src = format!("{QUERY}\nexport\n  from query bultin\n  to:\n    <export://b.csv> as CSV\n");
+        let d = s021(&src);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].help.as_deref().unwrap_or("").contains("did you mean `bulletin`?"), "{:?}", d[0].help);
+        let fix = d[0].fix.as_ref().expect("S021 fix");
+        assert_eq!(fix.edits.len(), 1);
+        assert_eq!(fix.edits[0].replacement, "bulletin");
+        // Fix anchors on the name only, not the whole `from …` line.
+        let sp = &fix.edits[0].span;
+        assert_eq!(&src[sp.start.offset..sp.end.offset], "bultin");
+    }
+
+    #[test]
+    fn unknown_query_s021_no_suggestion_when_far_or_concept() {
+        for name in ["zzzzzz", "Etudiant"] {
+            let src = format!("{QUERY}\nexport\n  from query {name}\n  to:\n    <export://b.csv> as CSV\n");
+            let d = s021(&src);
+            assert_eq!(d.len(), 1, "{name}: {d:?}");
+            assert!(d[0].help.is_none() && d[0].fix.is_none(), "{name}: {:?}", d[0]);
+        }
     }
 
     #[test]

@@ -173,10 +173,11 @@ fn optional_any_never_empty() {
 }
 
 #[test]
-fn s006_not_duplicated() {
+fn invalid_cardinality_not_duplicated() {
     let src = "concept T:\n  has x: 3..2 int\nconcept U:\n  sub T\nfact t a T\n";
     let d = all(src);
-    assert_eq!(d.iter().filter(|x| x.code == DiagnosticCode::Semantic(6)).count(), 1, "{d:?}");
+    assert_eq!(d.iter().filter(|x| x.code == DiagnosticCode::INVALID_CARDINALITY).count(), 1, "{d:?}");
+    assert!(!d.iter().any(|x| x.code == DiagnosticCode::UNBOUND_VARIABLE), "{d:?}");
     // no concept-level S049 for T nor U; the fact still names the root
     let s: Vec<_> = d.iter().filter(|x| x.code == DiagnosticCode::UNSATISFIABLE_CONCEPT).collect();
     assert_eq!(s.len(), 1, "{s:?}");
@@ -184,7 +185,7 @@ fn s006_not_duplicated() {
 }
 
 #[test]
-fn s006_vs_property_side_not_suppressed() {
+fn s052_vs_property_side_not_suppressed() {
     // `A` gets `at least 3` from its `has` line and `at most 2` from a property side.
     let src = "concept B\nconcept A:\n  has p: at least 3 B\nproperty p: A -> at most 2 B\n";
     let d = s049(src);
