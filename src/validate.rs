@@ -32,6 +32,7 @@
 //! - **S044** (info) property `equivalent to <path>` other than `q` / `^q`: only path ⇒ p is
 //!   inferred (plus a no-self-loop note for a top-level `q*` without a self-loop domain)
 //! - **S049** Fact typed with a concept that can have no instance (concept side in `types.rs`)
+//! - **S053** `unitdef` whose reference never resolves (unknown / calendar unit, broken reference, cycle)
 
 use std::collections::{HashMap, HashSet};
 
@@ -61,7 +62,8 @@ pub fn validate(
     check_equivalence(file, &mut diags);
     check_property_equivalence(file, &mut diags);
     // Quantities resolve against every `unitdef` in the indexed package.
-    let (units, _) = crate::units::build_registry_from_units(index.units());
+    let (units, unit_errors) = crate::units::build_registry_from_units(index.units());
+    check_unitdefs(file, &unit_errors, &units, &mut diags);
     validate_facts(file, index, &mut diags);
     check_owl_off(file, index, &mut diags);
     check_rule_restates_axiom(file, index, &mut diags);
@@ -260,6 +262,7 @@ fn fact_literals(file: &OntologyFile) -> Vec<&Literal> {
 /// **S007** for every malformed `quantity(...)` literal in `file`: fact values,
 /// query bodies and rule bodies. `index` supplies the project `unitdef`s.
 pub fn invalid_quantities(file: &OntologyFile, index: &SymbolIndex) -> Vec<Diagnostic> {
+    // S007 only: unitdef errors are S053, reported by `validate`.
     let (units, _) = crate::units::build_registry_from_units(index.units());
     quantity_diags_for(file, &units)
 }
@@ -276,6 +279,32 @@ fn quantity_diags_for(file: &OntologyFile, units: &UnitRegistry) -> Vec<Diagnost
     lits.into_iter().filter_map(|l| invalid_quantity(l, units)).collect()
 }
 
+/// **S053**: a `unitdef` that never resolves. `unit_errors` are package-wide
+/// (`index.units()`); only those declared in `file` are reported, so a
+/// multi-file package shows each once.
+// ponytail: ownership is matched by (name, span) because the index stores
+// clones. Two files declaring the same name at the same line/column, one broken
+// and one fine, would both show the error. Upgrade path: pass the file path to
+// `validate` and add `SymbolIndex::units_of(path)`.
+fn check_unitdefs(
+    file: &OntologyFile,
+    unit_errors: &[crate::units::UnitDefError],
+    units: &UnitRegistry,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let own: Vec<_> = crate::units::unit_defs(file).map(|u| (u.name.get().as_str(), u.span.or(u.name.span))).collect();
+    for e in unit_errors.iter().filter(|e| own.contains(&(e.name.as_str(), e.span))) {
+        let mut b = DiagnosticBuilder::error(DiagnosticCode::INVALID_UNITDEF, e.to_string())
+            .span_opt(e.span.map(Into::into));
+        if let crate::units::UnitDefErrorKind::Unit(dolfin_units::UnitError::UnknownUnit(r)) = &e.kind {
+            if let Some(s) = suggest_unit(r, units) {
+                b = b.help(did_you_mean(&s));
+            }
+        }
+        diags.push(b.build());
+    }
+}
+
 /// The one S007 builder: facts, queries and rules share it.
 fn invalid_quantity(lit: &Literal, units: &UnitRegistry) -> Option<Diagnostic> {
     let Literal::Quantity { content, span, .. } = lit else { return None };
@@ -290,7 +319,7 @@ fn invalid_quantity(lit: &Literal, units: &UnitRegistry) -> Option<Diagnostic> {
     )
     .span_opt(span.map(Into::into));
     if let Some(s) = hint {
-        b = b.help(format!("did you mean `{s}`?"));
+        b = b.help(did_you_mean(&s));
     }
     Some(b.build())
 }
@@ -299,6 +328,8 @@ fn invalid_quantity(lit: &Literal, units: &UnitRegistry) -> Option<Diagnostic> {
 /// units joined by `.` (`kWh` → `kW.h`), else the nearest registered token by
 /// edit distance (ties broken alphabetically).
 // ponytail: first split wins (`kmh` -> `km.h`); rank against `/` forms if that proves wrong.
+// Not `fuzzy_ranked`: nucleo ignores case (`mW` vs `MW`)
+// and subsequence-matches most prefixed units on short tokens.
 fn suggest_unit(tok: &str, units: &UnitRegistry) -> Option<String> {
     let split = tok.char_indices().skip(1).map(|(i, _)| tok.split_at(i)).find(|(a, b)| {
         units.resolve(a).is_ok() && units.resolve(b).is_ok()
@@ -3018,6 +3049,21 @@ query q:
     }
 
     #[test]
+    fn suggest_unit_fallback_is_case_exact() {
+        // Edit distance is case-sensitive: `mhz` -> `mHz`, `Mhz` -> `MHz`
+        // (nucleo ignores case and would rank both the same).
+        for (tok, want) in [("mhz", "`mHz`"), ("Mhz", "`MHz`")] {
+            let src = format!(
+                "concept Reading:\n  has imported: quantity\n\nquery q:\n  ?r a Reading\n    imported [ > quantity(10 {tok}) ]\n  return\n    ?r\n"
+            );
+            let diags = quantity_diags(&src);
+            assert_eq!(diags.len(), 1, "{diags:?}");
+            let help = format!("{:?}", diags[0].help);
+            assert!(help.contains(want), "{tok}: {help}");
+        }
+    }
+
+    #[test]
     fn query_valid_unit_no_diagnostic() {
         let src = "\
 concept Reading:
@@ -3059,6 +3105,45 @@ rule r2:
     ?r imported quantity(3 zonks)
 ";
         assert_eq!(quantity_diags(t).len(), 1);
+    }
+
+    #[test]
+    fn invalid_unitdef_emits_s053_at_declaration() {
+        let file = parse("unitdef XYZ: scale 2 NOSUCHUNIT\n");
+        let index = make_index(&file);
+        let resolved = make_resolved(&file, &index);
+        let diags: Vec<_> = validate(&file, &index, &resolved)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::INVALID_UNITDEF)
+            .collect();
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("XYZ") && diags[0].message.contains("NOSUCHUNIT"));
+        let u = file
+            .declarations
+            .iter()
+            .find_map(|d| match d { Declaration::Unit(u) => Some(u), _ => None })
+            .unwrap();
+        let want: Option<_> = u.span.map(Into::into);
+        assert!(want.is_some());
+        assert_eq!(diags[0].span, want);
+    }
+
+    #[test]
+    fn invalid_unitdef_reported_only_in_owning_file() {
+        let units = parse("unitdef XYZ: scale 2 NOSUCHUNIT\n");
+        let q = parse("concept Account\n");
+        let mut index = SymbolIndex::default();
+        index.add_file("units.dlf", &units);
+        index.add_file("q.dlf", &q);
+        let s053 = |f: &OntologyFile| {
+            let resolved = make_resolved(f, &index);
+            validate(f, &index, &resolved)
+                .into_iter()
+                .filter(|d| d.code == DiagnosticCode::INVALID_UNITDEF)
+                .count()
+        };
+        assert_eq!(s053(&units), 1);
+        assert_eq!(s053(&q), 0);
     }
 
     #[test]
@@ -3173,7 +3258,7 @@ fact rex a Animal
         // `length / duration` = `speed`: `duration` is the T¹ dimension.
         let src = "concept A:\n  has l: length\n  has d: duration\n";
         let (l, d) = (dim(src, "l").unwrap(), dim(src, "d").unwrap());
-        assert_eq!(Some(l.divide(&d)), dolfin_units::builtin_dimension_type("speed"));
+        assert_eq!(l.divide(&d).ok(), dolfin_units::builtin_dimension_type("speed"));
     }
 
     #[test]
