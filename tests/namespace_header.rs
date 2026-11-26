@@ -22,7 +22,7 @@ fn header_file_indexes_under_declared_namespace() {
     assert!(person.file.as_deref().is_some_and(|f| f.ends_with("odd name.dlf")), "{:?}", person.file);
     assert!(index.get("odd_name.Person").is_none());
     assert!(index.get("x.Person").is_none());
-    let diags = analyze_with_index(main, index).diagnostics;
+    let diags = analyze_with_index(&main, index).diagnostics;
     assert!(diags.is_empty(), "{diags:?}");
 }
 
@@ -34,7 +34,7 @@ fn multi_segment_header_aliases_last_segment() {
     // Parity with path files: `hr.people.Person` resolves by suffix matching, as `hr/people.dlf` does.
     let main = parse("concept E:\n  has p: hr.people.Person\n");
     index.add_file("file:///p/main.dlf", &main);
-    let diags = analyze_with_index(main, index).diagnostics;
+    let diags = analyze_with_index(&main, index).diagnostics;
     assert!(diags.is_empty(), "{diags:?}");
 }
 

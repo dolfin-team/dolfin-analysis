@@ -29,7 +29,7 @@
 //! - **S049** A concept that can have no instance (merged cardinality,
 //!   disjoint required ranges, too few enum members, empty superconcept or
 //!   required range, see [`crate::infer::empty`]). Facts typed with one are
-//!   in `validate.rs`. See [`check_unsatisfiable`].
+//!   in `validate::facts`. See [`check_unsatisfiable`].
 
 use std::cell::LazyCell;
 
@@ -129,7 +129,7 @@ pub fn check_types(file: &OntologyFile, index: &SymbolIndex) -> Vec<Diagnostic> 
             // every check in this module is about *declarations* (a `sub`
             // parent, a property domain, a declared cardinality range), and a
             // mapping declares no type. Its `to:` templates are instance data;
-            // their names are checked by `validate::validate_mappings`.
+            // their names are checked by `validate::mappings_exports`.
             Declaration::Export(_) => {}
             Declaration::Mapping(_) => {}
         }
@@ -163,7 +163,7 @@ fn check_is_concept_type_ref(
                     msg(&name.last(), kind_label(&sym.kind)),
                 )
                 .span_opt(span.map(Into::into));
-                let start = span.map(|s| dolfin_diagnostic::Span::from(s).start);
+                let start = span.map(|s| s.start);
                 if let (Some((p, inverse)), Some(start)) = (with, start) {
                     let n = name.last();
                     // ponytail: `sym` is name-keyed, so a fact and an individual
@@ -245,7 +245,7 @@ fn check_restrictions(
                         kind_label(&sym.kind)
                     ),
                 )
-                .span_opt(property.span.map(Into::into))
+                .span_opt(property.span)
                 .build(),
             ),
             None if crate::resolve::decided_by_alias_or_import(property, file, index) => {}
@@ -274,7 +274,7 @@ pub fn check_compare(
 ) -> Result<(), Diagnostic> {
     let p = property.last();
     let s004 = |msg: String| {
-        DiagnosticBuilder::error(DiagnosticCode::UNKNOWN_PROPERTY, msg).span_opt(property.span.map(Into::into)).build()
+        DiagnosticBuilder::error(DiagnosticCode::UNKNOWN_PROPERTY, msg).span_opt(property.span).build()
     };
     if inverse {
         return Err(s004(format!("`with ^{p}: > …` compares values of `{p}`: an inverse has no literal value")));
@@ -335,7 +335,7 @@ fn check_field_iris_agree(file: &OntologyFile, diags: &mut Vec<Diagnostic>) {
                         DiagnosticCode::CONFLICTING_FIELD_IRI,
                         format!("field `{}` already has the IRI <{seen}>: all fields of one name are one property", h.name),
                     )
-                    .span_opt(h.span.map(Into::into))
+                    .span_opt(h.span)
                     .build(),
                 );
             }
@@ -371,7 +371,7 @@ fn check_sides_given_once(p: &PropertyDef, diags: &mut Vec<Diagnostic>) {
                     format!("the {side} of property `{name}` conflicts with itself"),
                 )
             };
-            diags.push(d.span_opt(axiom.span().map(Into::into)).build());
+            diags.push(d.span_opt(axiom.span()).build());
         }
     }
 }
@@ -421,7 +421,7 @@ fn check_cardinality(card: &Cardinality, span: Option<Span>, diags: &mut Vec<Dia
                     DiagnosticCode::INVALID_CARDINALITY,
                     format!("invalid cardinality range {min}..{max}: min must be ≤ max"),
                 )
-                .span_opt(span.map(Into::into))
+                .span_opt(span)
                 .build(),
             );
         }
@@ -431,7 +431,7 @@ fn check_cardinality(card: &Cardinality, span: Option<Span>, diags: &mut Vec<Dia
 /// its name. A concept empty only through an empty superconcept is left to
 /// that root. A min > max on one line is S052's, so not repeated here.
 // ponytail: no gate (property sides in other files constrain a concept too),
-// so this may build the TypeIndex when no other check did; validate_facts
+// so this may build the TypeIndex when no other check did; validate::Ctx
 // builds its own too. Cache it (index.rs `type_index`) if profiles show it.
 fn check_unsatisfiable(
     file: &OntologyFile,
@@ -452,7 +452,7 @@ fn check_unsatisfiable(
         let Some(id) = local_class(ti, file, c.name.get()) else { continue };
         let Some(reason) = empty.get(&id) else { continue };
         let mut b = DiagnosticBuilder::error(DiagnosticCode::UNSATISFIABLE_CONCEPT, ti.explain_empty(id, &empty))
-            .span_opt(c.name.span.or(c.span).map(Into::into));
+            .span_opt(c.name.span.or(c.span));
         match reason {
             Emptiness::Super(_) => continue,
             Emptiness::Bounds { prop, min, max, min_from, max_from } => {
@@ -463,7 +463,7 @@ fn check_unsatisfiable(
                 }
                 for (s, msg) in [(lo, format!("at least {min} here")), (hi, format!("at most {max} here"))] {
                     if let Some((span, true)) = s {
-                        b = b.label(span.into(), msg);
+                        b = b.label(span, msg);
                     }
                 }
             }
@@ -636,7 +636,7 @@ const NOW_HELP: &str =
 fn check_now_comparisons(file: &OntologyFile, ti: &LazyCell<TypeIndex, Box<dyn FnOnce() -> TypeIndex + '_>>, diags: &mut Vec<Diagnostic>) {
     let s045 = |what: &str, err: &str, span: Option<Span>| {
         DiagnosticBuilder::error(DiagnosticCode::NOW_INCOMPARABLE, format!("{what} is {err}: it never compares with `now()`"))
-            .span_opt(span.map(Into::into))
+            .span_opt(span)
             .help(NOW_HELP)
             .build()
     };
@@ -659,7 +659,7 @@ fn check_now_comparisons(file: &OntologyFile, ti: &LazyCell<TypeIndex, Box<dyn F
                     code,
                     format!("`[ {} {} ]` on `{}` is not enforced: {why}", c.operator.symbol(), c.value, h.name),
                 )
-                .span_opt(c.span.map(Into::into))
+                .span_opt(c.span)
             };
             // S045 is about `now()` only: a `$g` / arithmetic operand's
             // comparability is the condition compiler's (S015).
@@ -673,7 +673,6 @@ fn check_now_comparisons(file: &OntologyFile, ti: &LazyCell<TypeIndex, Box<dyn F
                 let mut d = not_enforced(DiagnosticCode::NOW_BOUND_NOT_ENFORCED, why).help(format!("write `list of ({} [ … ])` to bound each element", h.type_ref));
                 if let (None, None, Some(ts), Some(hs)) = (fixed.filter(|f| std::ptr::eq(*f, h)), h.derived_value(), h.type_ref.span(), h.span) {
                     fixed = Some(h);
-                    let (ts, hs): (dolfin_diagnostic::Span, dolfin_diagnostic::Span) = (ts.into(), hs.into());
                     d = d.fix(FixSuggestion::new(
                         format!("Bound each element: `list of ({} [ … ])`", h.type_ref),
                         vec![TextEdit::new(dolfin_diagnostic::Span::at(ts.start), "("), TextEdit::new(dolfin_diagnostic::Span::at(hs.end), ")")],
@@ -710,7 +709,7 @@ fn now_field(
                 DiagnosticCode::NOW_TYPE_UNKNOWN,
                 format!("cannot tell the type of `{name}`: `now()` is compared as a date_time; declare it with `has` in this concept"),
             )
-            .span_opt(span.map(Into::into))
+            .span_opt(span)
             .help(NOW_HELP)
             .build(),
         ),

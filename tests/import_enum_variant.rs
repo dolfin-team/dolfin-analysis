@@ -37,7 +37,7 @@ fn s009(src: &str, imports: &[ImportedOntology]) -> Vec<Diagnostic> {
     let mut index = SymbolIndex::default();
     index.add_file("p2.dlf", &file);
     index.set_imports(imports);
-    analyze_with_index(file, index)
+    analyze_with_index(&file, index)
         .diagnostics
         .into_iter()
         .filter(|d| d.code == DiagnosticCode::UNRESOLVED_REFERENCE)

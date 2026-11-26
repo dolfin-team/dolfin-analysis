@@ -236,7 +236,7 @@ impl FileSymbols {
                 // concept/property names its `to:` templates *use* are
                 // references, not declarations: they are resolved by
                 // `resolve::resolve_mapping` and checked by
-                // `validate::validate_mappings`.
+                // `validate::mappings_exports`.
                 Declaration::Export(_) => {}
                 Declaration::Mapping(_) => {}
             }

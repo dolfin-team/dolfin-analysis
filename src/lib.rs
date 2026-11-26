@@ -41,6 +41,8 @@ pub mod types;
 pub mod units;
 pub mod validate;
 
+use std::sync::Arc;
+
 // ── Re-exports ────────────────────────────────────────────────────────────────
 
 pub use dolfin_diagnostic::{Diagnostic, DiagnosticCode, Severity};
@@ -52,7 +54,8 @@ pub use validate::invalid_quantities;
 /// Everything produced by a full semantic analysis pass on one file.
 pub struct AnalysisResult {
     /// All symbols declared in the file (and any previously indexed files).
-    pub index: SymbolIndex,
+    /// Shared: a workspace pass hands one snapshot to every file it analyses.
+    pub index: Arc<SymbolIndex>,
     /// Semantic diagnostics (resolve + validate + type checks).
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -65,18 +68,19 @@ pub struct AnalysisResult {
 /// with `add_file` across all open files and call [`analyze_with_index`].
 pub fn analyze(file: rowl::OntologyFile) -> AnalysisResult {
     let index = SymbolIndex::from_file(&file);
-    analyze_with_index(file, index)
+    analyze_with_index(&file, index)
 }
 
 /// Analyse a file using a pre-built (potentially multi-file) index.
 ///
 /// This is the workspace-aware variant: the caller builds the `SymbolIndex`
 /// from all known files and passes it in so cross-file references resolve.
-pub fn analyze_with_index(file: rowl::OntologyFile, index: SymbolIndex) -> AnalysisResult {
-    let resolved = resolve::resolve_file(&file, &index);
+pub fn analyze_with_index(file: &rowl::OntologyFile, index: impl Into<Arc<SymbolIndex>>) -> AnalysisResult {
+    let index = index.into();
+    let resolved = resolve::resolve_file(file, &index);
 
-    let mut diagnostics = validate::validate(&file, &index, &resolved);
-    diagnostics.extend(types::check_types(&file, &index));
+    let mut diagnostics = validate::validate(file, &index, &resolved);
+    diagnostics.extend(types::check_types(file, &index));
 
     AnalysisResult { index, diagnostics }
 }

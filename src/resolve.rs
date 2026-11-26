@@ -90,7 +90,7 @@ pub fn resolve_file(file: &OntologyFile, index: &SymbolIndex) -> ResolvedFile {
             Declaration::Alias(_) => {}
             // A `to:` template's types resolve exactly like a hand-written
             // fact's (spec benefit #2). Property names are checked by
-            // `validate::validate_mappings`, mirroring facts, which resolve
+            // `validate::mappings_exports`, mirroring facts, which resolve
             // types here and properties there.
             Declaration::Export(_) => {}
             Declaration::Mapping(m) => resolve_mapping(m, &cx, &mut result),

@@ -124,7 +124,7 @@ pub struct TypeIndex {
     bound_from: HashMap<(ClassId, PropId), (ClassId, Option<ClassId>)>,
 }
 
-/// What the checks need to know of a reified property (see `validate::check_reified_properties`).
+/// What the checks need to know of a reified property (see `validate::properties`).
 #[derive(Debug, Clone)]
 pub struct Reified {
     /// It has `has` annotation lines (not only a `via`).

@@ -184,7 +184,7 @@ fn s037_across_files() {
             let mut index = SymbolIndex::default();
             index.add_file("lib.dlf", &lib);
             index.add_file("main.dlf", &main);
-            let n = analyze_with_index(main, index).diagnostics.into_iter().filter(|d| d.code == S037).count();
+            let n = analyze_with_index(&main, index).diagnostics.into_iter().filter(|d| d.code == S037).count();
             assert_eq!(n, want, "sub {sub}, {head}");
         }
     }

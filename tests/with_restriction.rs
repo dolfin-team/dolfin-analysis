@@ -89,7 +89,7 @@ property q: (with ^bfo.occupiesTemporalRegion: bfo.Process) -> bfo.Process
     let mut index = SymbolIndex::default();
     index.add_file("bfo.dlf", &bfo);
     index.add_file("main.dlf", &main);
-    let d: Vec<_> = analyze_with_index(main, index)
+    let d: Vec<_> = analyze_with_index(&main, index)
         .diagnostics
         .into_iter()
         .filter(|d| d.code == DiagnosticCode::UNKNOWN_PROPERTY)

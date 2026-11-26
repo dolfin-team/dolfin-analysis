@@ -105,8 +105,8 @@ pub(crate) fn declare_property_fix(
     let line = format!("has {written}: {decl}");
     let (span, text) = concept_field_insert(owner.def, &line, &field_indent(owner.schema))?;
     let edit = match owner.target {
-        Target::Current => TextEdit::new(span.into(), text),
-        Target::File(key) => TextEdit::new_in_file(key, span.into(), text),
+        Target::Current => TextEdit::new(span, text),
+        Target::File(key) => TextEdit::new_in_file(key, span, text),
     };
     Some(FixSuggestion::new(
         format!("Declare property `{name}: {ty}` in `{}`", owner.def.name.get()),
@@ -268,7 +268,7 @@ pub(crate) fn add_any_fix(
         .filter_map(|(target, h, _)| {
             let start = h.type_ref.span()?.start;
             (start.offset == h.name_span?.end.offset + rowl::ast::NAME_TYPE_GAP).then(|| {
-                let span: dolfin_diagnostic::Span = Span { start, end: start }.into();
+                let span = Span { start, end: start };
                 match target {
                     Target::Current => TextEdit::new(span, prefix.clone()),
                     Target::File(key) => TextEdit::new_in_file(key.clone(), span, prefix.clone()),

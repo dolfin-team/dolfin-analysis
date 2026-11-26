@@ -167,7 +167,7 @@ fn cross_file_inverse_inherits_required() {
     let mut index = SymbolIndex::default();
     index.add_file("lib.dlf", &lib);
     index.add_file("main.dlf", &main);
-    let n = analyze_with_index(main, index)
+    let n = analyze_with_index(&main, index)
         .diagnostics
         .into_iter()
         .filter(|d| d.code == DiagnosticCode::REIFIED_REFLEXIVE_REQUIRED)

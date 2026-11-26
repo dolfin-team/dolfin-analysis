@@ -19,6 +19,6 @@ fn dashed_file_goto_definition_and_resolution() {
     let dog = index.get("my_file.Dog").expect("my_file.Dog indexed");
     assert!(dog.definition_span.is_some());
     assert!(dog.file.as_deref().is_some_and(|f| f.ends_with("my-file.dlf")), "{:?}", dog.file);
-    let diags = analyze_with_index(main, index).diagnostics;
+    let diags = analyze_with_index(&main, index).diagnostics;
     assert!(diags.is_empty(), "{diags:?}");
 }

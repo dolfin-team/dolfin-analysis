@@ -27,7 +27,7 @@ fn s004_diags(src: &str, imports: &[ImportedOntology]) -> Vec<Diagnostic> {
     let mut index = SymbolIndex::default();
     index.add_file("activite.dlf", &file);
     index.set_imports(imports);
-    analyze_with_index(file, index)
+    analyze_with_index(&file, index)
         .diagnostics
         .into_iter()
         .filter(|d| d.code == DiagnosticCode::UNKNOWN_PROPERTY)
@@ -86,7 +86,7 @@ fn declare_fix(facts_key: &str, facts: &str, others: &[(&str, &str)]) -> Option<
     }
     let file = rowl::parser::parse_ontology(facts).ontology.unwrap();
     index.add_file(facts_key, &file);
-    analyze_with_index(file, index)
+    analyze_with_index(&file, index)
         .diagnostics
         .into_iter()
         .filter_map(|d| d.fix)

@@ -207,7 +207,7 @@ fn analyze_in(files: &[(&str, &str)], at: usize) -> Vec<Diagnostic> {
     for (p, f) in &parsed {
         index.add_file(p, f);
     }
-    analyze_with_index(parsed[at].1.clone(), index)
+    analyze_with_index(&parsed[at].1, index)
         .diagnostics
         .into_iter()
         .filter(|d| d.code == DiagnosticCode::UNSATISFIABLE_CONCEPT)
