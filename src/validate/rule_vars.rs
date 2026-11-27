@@ -1,4 +1,5 @@
-//! S006: variables a rule `match:` binds, and `then:` variables it does not.
+//! S006: variables a rule `match:` binds, `then:` variables it does not, and
+//! `match:` comparison operands (`[ = ?x ]`) nothing binds.
 
 use std::collections::HashSet;
 
@@ -68,6 +69,18 @@ fn collect_object_vars(object: &Object, out: &mut HashSet<String>) {
     }
 }
 
+/// Variables a `?variable [ … ]` line reads: the variable itself plus every
+/// variable on the right-hand side of a comparison. Never a comparison's
+/// `binding` (a name the line introduces, not one it reads).
+pub(super) fn collect_filter_read_vars(variable: &str, block: &ConstraintBlock, out: &mut HashSet<String>) {
+    out.insert(variable.to_string());
+    for c in &block.constraints {
+        if let Constraint::Comparison { value, .. } = c {
+            collect_expr_vars(value, out);
+        }
+    }
+}
+
 fn collect_expr_vars(expr: &Expr, out: &mut HashSet<String>) {
     rowl::ast::walk::walk_expr(expr, &mut |l| {
         if let rowl::ast::walk::Leaf::Expr(Expr::Variable { name, .. }) = l {
@@ -79,17 +92,95 @@ fn collect_expr_vars(expr: &Expr, out: &mut HashSet<String>) {
 fn collect_block_vars(block: &ConstraintBlock, out: &mut HashSet<String>) {
     for constraint in &block.constraints {
         match constraint {
-            Constraint::Comparison { binding, value, .. } => {
+            Constraint::Comparison { binding, .. } => {
+                // `value` is read, not bound: see `collect_comparison_reads`.
                 if let Some(b) = binding {
                     out.insert(b.clone());
                 }
-                collect_expr_vars(value, out);
             }
             Constraint::PropertyValue { value, .. } | Constraint::Inverse { value, .. } => {
                 collect_object_vars(value, out);
             }
             Constraint::PropertyConstraint { block, .. }
             | Constraint::InverseNested { block, .. } => collect_block_vars(block, out),
+            Constraint::TypeIs { .. } => {}
+        }
+    }
+}
+
+/// A variable a `match:` line reads, with the span of that use.
+pub(super) type Read = (String, Option<rowl::error::Span>);
+
+/// Variables a rule `match:` line reads in a comparison (`[ > ?x ]`, `[ = ?x ]`),
+/// with the span of each use, in source order. Reads that an `Aggregate` block
+/// binds in its own inner patterns are dropped (they are local to it).
+/// `?v [ … ]` filter lines are not walked (S020 / `filter_n3_encodable` own them).
+pub(super) fn collect_comparison_reads(pattern: &Pattern, out: &mut Vec<Read>) {
+    match pattern {
+        Pattern::Triple { subject, object, .. }
+        | Pattern::Inverse { subject, object, .. }
+        | Pattern::PathTriple { subject, object, .. } => {
+            subject_reads(subject, out);
+            object_reads(object, out);
+        }
+        Pattern::AnnotatedTriple { subject, object, annotations, .. } => {
+            subject_reads(subject, out);
+            object_reads(object, out);
+            block_reads(annotations, out);
+        }
+        Pattern::Type { subject, .. } => subject_reads(subject, out),
+        Pattern::Quantified { constraint, patterns, .. } => {
+            if let Some(block) = constraint {
+                block_reads(block, out);
+            }
+            for nested in patterns {
+                collect_comparison_reads(nested, out);
+            }
+        }
+        Pattern::QueryCall { args, .. } => {
+            for arg in args {
+                if let QueryArg::Binding { value, .. } = arg {
+                    object_reads(value, out);
+                }
+            }
+        }
+        Pattern::Aggregate { patterns, .. } => {
+            let (mut inner, mut inner_bound) = (Vec::new(), HashSet::new());
+            for p in patterns {
+                collect_comparison_reads(p, &mut inner);
+                collect_pattern_vars(p, &mut inner_bound);
+            }
+            out.extend(inner.into_iter().filter(|(name, _)| !inner_bound.contains(name)));
+        }
+        Pattern::Filter { .. } => {}
+    }
+}
+
+fn subject_reads(subject: &Subject, out: &mut Vec<Read>) {
+    if let Subject::Constraint { block, .. } = subject {
+        block_reads(block, out);
+    }
+}
+
+fn object_reads(object: &Object, out: &mut Vec<Read>) {
+    if let Object::Constraint { block } = object {
+        block_reads(block, out);
+    }
+}
+
+fn block_reads(block: &ConstraintBlock, out: &mut Vec<Read>) {
+    for constraint in &block.constraints {
+        match constraint {
+            Constraint::Comparison { value, span, .. } => {
+                rowl::ast::walk::walk_expr(value, &mut |l| {
+                    if let rowl::ast::walk::Leaf::Expr(Expr::Variable { name, span: var_span }) = l {
+                        out.push((name.clone(), var_span.or(*span)));
+                    }
+                });
+            }
+            Constraint::PropertyValue { value, .. } | Constraint::Inverse { value, .. } => object_reads(value, out),
+            Constraint::PropertyConstraint { block, .. }
+            | Constraint::InverseNested { block, .. } => block_reads(block, out),
             Constraint::TypeIs { .. } => {}
         }
     }
@@ -182,15 +273,13 @@ fn report_if_unbound(
     if bound.contains(name) {
         return;
     }
-    diags.push(
-        DiagnosticBuilder::error(
-            DiagnosticCode::UNBOUND_VARIABLE,
-            format!(
-                "unbound variable `{}` in the `then` block of {} — it is not bound by the `match` block",
-                name, ctx
-            ),
-        )
-        .span_opt(span)
-        .build(),
-    );
+    diags.push(unbound_diag(
+        format!("unbound variable `{}` in the `then` block of {} — it is not bound by the `match` block", name, ctx),
+        span,
+    ));
+}
+
+/// The S006 error at `span`.
+pub(super) fn unbound_diag(message: String, span: Option<rowl::error::Span>) -> Diagnostic {
+    DiagnosticBuilder::error(DiagnosticCode::UNBOUND_VARIABLE, message).span_opt(span).build()
 }

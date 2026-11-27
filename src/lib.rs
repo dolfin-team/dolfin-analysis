@@ -47,7 +47,7 @@ use std::sync::Arc;
 
 pub use dolfin_diagnostic::{Diagnostic, DiagnosticCode, Severity};
 pub use index::{Symbol, SymbolIndex, SymbolKind};
-pub use validate::invalid_quantities;
+pub use validate::{filter_bound_vars, filter_n3_encodable, invalid_quantities, FILTER_SHACL_ONLY};
 
 // ── Analysis result ───────────────────────────────────────────────────────────
 

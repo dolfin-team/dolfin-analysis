@@ -228,8 +228,13 @@ impl<'a> Builder<'a> {
                 }
             }
             // `?v [ … ]` constrains the node of `?v` like a `[ … ]` object.
+            // Its block is the variable's node, so a comparison picks its kind
+            // (`log:` / `dq:` / `now()` part) as in the `?s p [ … ]` form.
             Pattern::Filter { variable, block, .. } => {
                 let v = self.var(variable);
+                if let Some(s) = &block.span {
+                    self.rg.blocks.insert(s.start.offset, v);
+                }
                 self.constrain(v, block);
             }
             // Not rendered in N3 either.

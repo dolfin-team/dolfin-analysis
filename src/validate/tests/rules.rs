@@ -99,6 +99,89 @@ rule r:
 }
 
 
+// ── S006 comparison operand nothing binds (todo 1286) ────────────────────
+
+const SMALLEST_HEAD: &str = "\
+concept LengthHolder
+concept Smallest
+concept Longest
+property value: LengthHolder -> int
+";
+
+const SMALLEST_MATCH: &str = "\
+rule smallest:
+  match:
+    ?one a LengthHolder
+    ?one value ?val1
+    ?two a LengthHolder
+    ?two value [=?val2, > ?val1]
+    ?three a LengthHolder
+    ?three value [>?val2]
+";
+
+const SMALLEST_THEN: &str = "  then:
+    ?one a Smallest
+    ?three a Longest
+";
+
+#[test]
+fn comparison_reading_never_bound_variable_emits_s006() {
+    let src = format!("{SMALLEST_HEAD}{SMALLEST_MATCH}{SMALLEST_THEN}");
+    let diags = unbound(&src);
+    assert_eq!(diags.len(), 1, "expected one S006 (deduped), got: {:?}", diags);
+    assert!(diags[0].message.contains("?val2"), "{}", diags[0].message);
+    assert!(diags[0].message.contains("rule `smallest`"), "{}", diags[0].message);
+    let start = src.find("?two value").unwrap();
+    let end = start + src[start..].find('\n').unwrap();
+    let at = diags[0].span.as_ref().expect("span").start.offset;
+    assert!(at >= start && at <= end, "span at {at} not on the ?two line ({start}..{end})");
+}
+
+#[test]
+fn comparison_variable_bound_elsewhere_is_clean() {
+    // ?val2 is bound AFTER the lines that read it: order must not matter.
+    let src = format!("{SMALLEST_HEAD}{SMALLEST_MATCH}    ?four a LengthHolder\n    ?four value ?val2\n{SMALLEST_THEN}");
+    let diags = unbound(&src);
+    assert!(diags.is_empty(), "unexpected S006: {:?}", diags);
+}
+
+#[test]
+fn comparison_read_bound_by_parent_rule_is_clean() {
+    let src = format!(
+        "{SMALLEST_HEAD}rule r:\n  match:\n    ?a a LengthHolder\n    ?a value ?v\n  then:\n    match:\n      ?b value [ > ?v ]\n    then:\n      ?b a Longest\n"
+    );
+    let diags = unbound(&src);
+    assert!(diags.is_empty(), "unexpected S006: {:?}", diags);
+}
+
+const PET_HEAD: &str = "\
+concept Owner
+concept Pet
+concept BusyOwner
+property owner: Pet -> Owner
+property weight: Pet -> int
+property limit: Pet -> int
+";
+
+#[test]
+fn aggregate_inner_comparison_reading_inner_variable_is_clean() {
+    let src = format!(
+        "{PET_HEAD}rule r:\n  match:\n    ?o a Owner\n    sum ?w as ?t\n      ?pet owner ?o\n      ?pet weight ?w\n      ?pet limit [ > ?w ]\n    ?t [ > 5 ]\n  then:\n    ?o a BusyOwner\n"
+    );
+    let diags = unbound(&src);
+    assert!(diags.is_empty(), "unexpected S006: {:?}", diags);
+}
+
+#[test]
+fn aggregate_inner_comparison_reading_unbound_variable_emits_s006() {
+    let src = format!(
+        "{PET_HEAD}rule r:\n  match:\n    ?o a Owner\n    sum ?w as ?t\n      ?pet owner ?o\n      ?pet weight ?w\n      ?pet limit [ > ?z ]\n    ?t [ > 5 ]\n  then:\n    ?o a BusyOwner\n"
+    );
+    let diags = unbound(&src);
+    assert_eq!(diags.len(), 1, "expected one S006, got: {:?}", diags);
+    assert!(diags[0].message.contains("?z"), "{}", diags[0].message);
+}
+
 // ── S031 rule restating an axiom (UX-10) ─────────────────────────────────
 
 const LINKSYM: &str = "rule linksym:\n  match:\n    ?a link ?b\n  then:\n    ?b link ?a\n";

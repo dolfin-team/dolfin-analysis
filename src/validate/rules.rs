@@ -1,4 +1,9 @@
-//! Rule declarations: S004, S006 / S020 aggregates, S031 rule restating an axiom.
+//! Rule declarations: S004, S006 / S020 aggregates and `?v [ … ]` lines, S031
+//! rule restating an axiom.
+//!
+//! [`filter_n3_encodable`] is codegen policy kept here on purpose: irukame
+//! already depends on this crate, and one shared predicate keeps the S020
+//! warning and the N3 emission in agreement.
 
 use std::collections::HashSet;
 
@@ -9,7 +14,11 @@ use rowl::{Constraint, ConstraintBlock, Object, OntologyFile, Pattern, Qualified
 use crate::index::SymbolIndex;
 use super::{
     check_property_qname, patterns::check_pattern_annotations, prop_last,
-    rule_vars::{check_then_object, check_then_subject, collect_pattern_vars}, Ctx,
+    rule_vars::{
+        check_then_object, check_then_subject, collect_comparison_reads, collect_filter_read_vars, collect_pattern_vars,
+        unbound_diag,
+    },
+    Ctx,
 };
 
 /// **S031** — a rule whose whole body is one of
@@ -99,11 +108,96 @@ fn var_triple<'a>(
     }
 }
 
+// ── `?v [ … ]` lines: which ones N3 can express ───────────────────────────────
+
+/// The reason (S020 tail, `skipped_rules` entry, `# rule r: …` comment) of a
+/// rule whose `?v [ … ]` line N3 cannot express.
+pub const FILTER_SHACL_ONLY: &str = "condition on a variable has no N3 encoding: the rule runs as SHACL-AF only";
+
+/// Variables a `?v [ … ]` line may read in N3, over a rule's flattened match
+/// list (enclosing rules' patterns first, as irukame's `flatten_rule` builds
+/// it): those of every line that is not an aggregate, quantifier or filter,
+/// plus every aggregate result. A variable bound only inside a quantifier or
+/// aggregate block is not in it.
+pub fn filter_bound_vars(patterns: &[Pattern]) -> HashSet<String> {
+    let mut bound = HashSet::new();
+    for p in patterns {
+        match p {
+            Pattern::Aggregate { result_var, .. } => {
+                bound.insert(result_var.clone());
+            }
+            Pattern::Quantified { .. } | Pattern::Filter { .. } => {}
+            _ => collect_pattern_vars(p, &mut bound),
+        }
+    }
+    bound
+}
+
+/// True when `?variable [ … ]` can be written as N3: every constraint is a
+/// comparison without a `?x > …` binding (N3 has no capture for it), and every
+/// variable it reads is in `bound`. All or nothing: never a partial condition.
+pub fn filter_n3_encodable(variable: &str, block: &ConstraintBlock, bound: &HashSet<String>) -> bool {
+    let comparisons = block
+        .constraints
+        .iter()
+        .all(|c| matches!(c, Constraint::Comparison { binding: None, .. }));
+    let mut reads = HashSet::new();
+    collect_filter_read_vars(variable, block, &mut reads);
+    comparisons && reads.is_subset(bound)
+}
+
+/// S020 for `?v [ … ]` lines, in quantifier and aggregate blocks too, against
+/// the rule's [`filter_bound_vars`].
+fn check_filters(patterns: &[Pattern], bound: &HashSet<String>, ctx: &str, diags: &mut Vec<Diagnostic>) {
+    for p in patterns {
+        match p {
+            Pattern::Filter { variable, block, span } if !filter_n3_encodable(variable, block, bound) => {
+                diags.push(
+                    DiagnosticBuilder::warning(
+                        DiagnosticCode::N3_NOT_EMITTED,
+                        format!("`{variable} [ … ]` in {ctx}: {FILTER_SHACL_ONLY} (validation)"),
+                    )
+                    .span_opt(span.map(Into::into))
+                    .build(),
+                );
+            }
+            Pattern::Quantified { patterns, .. } | Pattern::Aggregate { patterns, .. } => {
+                check_filters(patterns, bound, ctx, diags)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// S006 for a comparison operand no `match:` line binds (`?two value [ = ?val2 ]`
+/// with `?val2` nowhere else): N3 cannot evaluate it, retox refuses the rule.
+/// One report per variable, at its first use. Line order does not matter:
+/// `bound` is the whole block's (enclosing rules' included).
+/// ponytail: one flat `bound` per rule; a variable bound only inside a `none` /
+/// `all` block and read outside it is not flagged (same as the `then:` check).
+fn check_comparison_reads(patterns: &[Pattern], bound: &HashSet<String>, ctx: &str, diags: &mut Vec<Diagnostic>) {
+    let mut reads = Vec::new();
+    for p in patterns {
+        collect_comparison_reads(p, &mut reads);
+    }
+    let mut reported = HashSet::new();
+    for (name, span) in reads {
+        if !bound.contains(&name) && reported.insert(name.clone()) {
+            diags.push(unbound_diag(
+                format!(
+                    "variable `{name}` in {ctx} is only compared, never bound: bind it with another `match:` line (e.g. `?x value {name}`)"
+                ),
+                span,
+            ));
+        }
+    }
+}
+
 // ── Rule property validation (S004) ──────────────────────────────────────────
 
 pub(super) fn check_rule_decl(r: &rowl::ast::RuleDef, cx: &Ctx, diags: &mut Vec<Diagnostic>) {
     let ctx = format!("rule `{}`", r.name);
-    check_rule(r, cx.index, cx.file, cx.units, &ctx, &HashSet::new(), diags);
+    check_rule(r, cx.index, cx.file, cx.units, &ctx, &HashSet::new(), &[], diags);
 }
 
 fn check_rule(
@@ -113,23 +207,28 @@ fn check_rule(
     units: &UnitRegistry,
     ctx: &str,
     outer_bound: &HashSet<String>,
+    parents: &[Pattern],
     diags: &mut Vec<Diagnostic>,
 ) {
     // Variables a `then` assertion may reference are those introduced by this
     // rule's `match` block plus any inherited from an enclosing rule. We
-    // over-collect every variable appearing anywhere in `match` (subjects,
-    // objects, expression operands, constraint bindings, quantified variables,
+    // over-collect every variable in a binding position anywhere in `match`
+    // (subjects, objects, constraint bindings, quantified variables,
     // query-call args) rather than distinguishing binding from reference
     // positions — a conservative set that avoids false positives on valid rules.
     let mut bound = outer_bound.clone();
     for pattern in &r.match_block.patterns {
         collect_pattern_vars(pattern, &mut bound);
     }
+    check_comparison_reads(&r.match_block.patterns, &bound, ctx, diags);
 
     for pattern in &r.match_block.patterns {
         check_rule_pattern(pattern, index, file, units, ctx, diags);
     }
     check_rule_aggregates(&r.match_block.patterns, outer_bound, ctx, diags);
+    // Enclosing rules' patterns first, as the N3 output flattens a nested rule.
+    let flat = [parents, &r.match_block.patterns[..]].concat();
+    check_filters(&r.match_block.patterns, &filter_bound_vars(&flat), ctx, diags);
     for item in &r.then_block.items {
         match item {
             ThenItem::AssertionTriple { assertion, .. } => {
@@ -141,7 +240,7 @@ fn check_rule(
                 check_then_subject(subject, &bound, ctx, diags);
             }
             ThenItem::NestedRule { rule } => {
-                check_rule(rule, index, file, units, ctx, &bound, diags);
+                check_rule(rule, index, file, units, ctx, &bound, &flat, diags);
             }
         }
     }
@@ -149,7 +248,8 @@ fn check_rule(
 
 // ── Rule aggregates: the aggregated variable and the result's binding order ───
 
-/// Per aggregate in `patterns` (top level, where the grammar allows them):
+/// S006 / S020 per aggregate in `patterns` (top level, where the grammar allows them;
+/// S020 for `?v [ … ]` lines is [`check_filters`]):
 /// its aggregated variable is bound inside its block, and its result is
 /// not used by an earlier line, inside its own block, or by an enclosing
 /// rule (`outer`).
