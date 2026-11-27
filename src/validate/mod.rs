@@ -224,6 +224,11 @@ fn walk(cx: &Ctx, b: &mut Buckets) {
                 concepts::check_equivalence(c, b.out(Pass::Equivalence));
                 properties::check_owl_off_concept(c, cx, b.out(Pass::OwlOff));
                 properties::check_sub_sites_concept(c, cx, b.out(Pass::ReifiedSub));
+                // `a T` / value lines: the concept read as a fact (OWL 2 punning).
+                if let Some(f) = c.instance_fact() {
+                    facts::check_fact(&f, cx, b.out(Pass::Facts));
+                    temporal_units::check_dimensions(&f, cx, b.out(Pass::Dimensions));
+                }
             }
             Declaration::Property(p) => {
                 properties::check_property_equivalence(p, b.out(Pass::PropertyEquivalence));

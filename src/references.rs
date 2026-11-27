@@ -130,6 +130,9 @@ fn collect_file(file: &OntologyFile, target: Target) -> Vec<Span> {
                 for has in &c.has_declarations {
                     collect_has(has, target, has_names_property, &mut out);
                 }
+                if let Some(f) = c.instance_fact() {
+                    collect_fact(&f, target, &mut out);
+                }
             }
             Declaration::Property(p) => {
                 for t in p.domains().chain(p.ranges()) {

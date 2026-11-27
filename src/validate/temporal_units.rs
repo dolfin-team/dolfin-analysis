@@ -163,8 +163,10 @@ fn fact_literals(file: &OntologyFile) -> Vec<&Literal> {
     let mut out = Vec::new();
     let mut stack: Vec<&FactValue> = Vec::new();
     for decl in &file.declarations {
-        if let Declaration::Fact(f) = decl {
-            push_assertions(&f.assertions, &mut stack);
+        match decl {
+            Declaration::Fact(f) => push_assertions(&f.assertions, &mut stack),
+            Declaration::Concept(c) => push_assertions(&c.assertions, &mut stack),
+            _ => {}
         }
     }
     while let Some(value) = stack.pop() {

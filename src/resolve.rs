@@ -74,6 +74,9 @@ pub fn resolve_file(file: &OntologyFile, index: &SymbolIndex) -> ResolvedFile {
                 for has in &c.has_declarations {
                     resolve_has(has, &cx, &mut result);
                 }
+                if let Some(f) = c.instance_fact() {
+                    resolve_fact(&f, &cx, &mut result);
+                }
             }
             Declaration::Property(p) => {
                 for t in p.domains().chain(p.ranges()) {
