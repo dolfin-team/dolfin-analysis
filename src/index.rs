@@ -566,12 +566,6 @@ impl SymbolIndex {
         rowl::package::imported_named(local, &self.imported, true)
     }
 
-    /// The direct imports defining a non-property term (concept, enum,
-    /// fact...) whose local name is `local`, with its IRI. Non-transitive.
-    pub fn imported_type_candidates(&self, local: &str) -> Vec<(&ImportedOntology, &str)> {
-        rowl::package::imported_named(local, &self.imported, false)
-    }
-
     /// The direct imports set by [`set_imports`](Self::set_imports).
     pub fn imported_ontologies(&self) -> &[ImportedOntology] {
         &self.imported
@@ -685,14 +679,6 @@ impl SymbolIndex {
     /// Iterate all symbols across all files.
     pub fn iter(&self) -> impl Iterator<Item = &Symbol> {
         self.global.values()
-    }
-
-    /// Iterate symbols declared in a specific file.
-    pub fn iter_file(&self, path: &str) -> impl Iterator<Item = &Symbol> {
-        self.by_file
-            .get(path)
-            .into_iter()
-            .flat_map(|fs| fs.symbols.values())
     }
 
     /// Returns `true` if `name` resolves to a concept (i.e. a type).
