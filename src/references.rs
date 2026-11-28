@@ -55,6 +55,30 @@ pub fn find_references_in_file_of_kind(
     collect_file(file, Target { name: target, only, owners: None, in_annotation: false })
 }
 
+/// Keep only the trailing segment of `span`, where `name` is the simple
+/// (unescaped) name being rewritten.
+///
+/// A reference span covers the whole written name, which for a qualified
+/// reference (`pkg.Status`) is longer than the symbol being renamed. Rewriting
+/// the full span would drop the namespace prefix. The length is that of the
+/// name as written, so backticks (`` `Family-member` ``) are counted.
+// ponytail: a name written with optional backticks it does not need
+// (`` `person` ``) still narrows wrongly; upgrade by reading the source text.
+pub fn narrow_to_last_segment(span: Span, name: &str) -> Span {
+    let len = rowl::lexer::escape_name(name).len();
+    // A written name never spans lines; bail out if the span looks unusual.
+    if span.start.line != span.end.line
+        || span.end.offset.saturating_sub(span.start.offset) <= len
+        || span.end.column <= len
+    {
+        return span;
+    }
+    Span {
+        start: Location { line: span.end.line, column: span.end.column - len, offset: span.end.offset - len },
+        end: span.end,
+    }
+}
+
 /// What a name stands for at one use site.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -896,6 +920,43 @@ fn collect_then(then: &ThenBlock, target: Target, out: &mut Vec<Span>) {
 mod tests {
     use super::*;
     use rowl::parser::parse_ontology;
+
+    fn loc(line: usize, column: usize, offset: usize) -> Location {
+        Location { line, column, offset }
+    }
+
+    #[test]
+    fn narrow_to_last_segment_keeps_trailing_name() {
+        // `new_file_2.person` = 17 bytes, ends col 21 / offset 40
+        let span = Span { start: loc(3, 4, 23), end: loc(3, 21, 40) };
+        let n = narrow_to_last_segment(span, "person");
+        assert_eq!(n.start, loc(3, 15, 34));
+        assert_eq!(n.end, loc(3, 21, 40));
+    }
+
+    #[test]
+    fn narrow_to_last_segment_unqualified_unchanged() {
+        let span = Span { start: loc(3, 15, 34), end: loc(3, 21, 40) };
+        assert_eq!(narrow_to_last_segment(span, "person"), span);
+    }
+
+    #[test]
+    fn narrow_to_last_segment_multiline_unchanged() {
+        let span = Span { start: loc(2, 4, 23), end: loc(3, 21, 40) };
+        assert_eq!(narrow_to_last_segment(span, "person"), span);
+    }
+
+    #[test]
+    fn narrow_to_last_segment_counts_backticks() {
+        // `ns.` + "`Family-member`" (15 bytes) = 18 bytes, ends col 30 / offset 60
+        let span = Span { start: loc(3, 12, 42), end: loc(3, 30, 60) };
+        let n = narrow_to_last_segment(span, "Family-member");
+        assert_eq!(n.start, loc(3, 15, 45));
+        assert_eq!(n.end, span.end);
+        // Unqualified backticked name: span length equals written length.
+        let bare = Span { start: loc(3, 15, 45), end: loc(3, 30, 60) };
+        assert_eq!(narrow_to_last_segment(bare, "Family-member"), bare);
+    }
 
     fn parse(src: &str) -> OntologyFile {
         let result = parse_ontology(src);
