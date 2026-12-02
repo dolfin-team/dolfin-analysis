@@ -99,7 +99,7 @@ fn fact_value_id(v: &FactValue) -> Option<String> {
         // The asserted edge of an annotated value.
         FactValue::Annotated { target, .. } => fact_value_id(target),
         // A list is one `rdf:List` node (`s p _:l`), not a link to its members.
-        FactValue::Literal { .. } | FactValue::Block { .. } | FactValue::List { .. } => None,
+        FactValue::Literal { .. } | FactValue::Expr { .. } | FactValue::Block { .. } | FactValue::List { .. } => None,
     }
 }
 

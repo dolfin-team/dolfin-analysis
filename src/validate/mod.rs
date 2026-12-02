@@ -10,13 +10,13 @@
 //! | S003 | Circular inheritance (a concept that is its own ancestor through `sub`) | `concepts` |
 //! | S004 | Unknown property reference in a query, rule, fact or mapping | `mod.rs` (`check_property_qname`), called from `fact_values`, `mappings_exports`, `queries`, `rules` and `types.rs` |
 //! | S005 | Invalid temporal literal or `@locale` / `@timezone` directive (fact values) | `temporal_units` |
-//! | S006 | Unbound variable in a rule `then` block (not bound by `match`); aggregate variable binding; a comparison operand (`[ = ?x ]`) that no `match:` line binds | `rules`, `rule_vars` |
-//! | S007 | Malformed `quantity(...)` literal (facts, queries, rules) | `temporal_units` |
+//! | S006 | Unbound variable in a rule `then` block (not bound by `match`); aggregate variable binding; a comparison operand (`[ = ?x ]`) that no `match:` line binds; a query `return` expression column that reads an unbound variable or clashes with a body variable, another column, or a group-by / aggregate name; a variable in a fact value expression | `rules`, `rule_vars`, `queries`, `temporal_units` (fact expressions) |
+//! | S007 | Malformed `quantity(...)` literal (facts, queries, rules); unit error in a fact value expression (`quantity(1 kg) + quantity(1 m)`) | `temporal_units` |
 //! | S008 | Dimension mismatch: error on a fact value, warning on a query comparison (which can only match nothing) | `temporal_units` (facts), `patterns` (queries / rules) |
 //! | S009 | Bare fact value that is not a fact, enum member or concept (of the package, or one enum member of a direct import; several: ambiguous); `:name` into the package namespace | `fact_values` |
 //! | S010 | Fact missing a required field (`one`, `some`, `exactly n`, `at least n`, or no keyword: bare `has`) | `facts` |
 //! | S012 | Name not defined by the direct import whose namespace it uses | `mod.rs` (`check_unresolved`) |
-//! | S020 | Rule aggregate or `?v [ … ]` condition with no N3 encoding (runs as SHACL-AF only) | `rules` |
+//! | S020 | Rule aggregate or `?v [ … ]` condition with no N3 encoding (runs as SHACL-AF only); `?m = …` line or `then:` value computing on unit quantities (rule not compiled) | `rules` |
 //! | S021–S028 | `export` checks: unknown query, unbound column, modifiers on a named query, header lines, bad / duplicate target, unwritable JSON path, extension mismatch | `mappings_exports` |
 //! | S030 | `symmetric` / `transitive` axiom while the `reasoning` line leaves OWL off | `properties` |
 //! | S031 | Rule that only restates a `symmetric` / `transitive` / `inverse of` axiom (warning + delete fix; hint to enable OWL when OWL is off) | `rules` |
@@ -32,6 +32,9 @@
 //! | S044 | (info) property `equivalent to <path>` other than `q` / `^q`: only path ⇒ p is inferred (plus a no-self-loop note for a top-level `q*` without a self-loop domain) | `properties` |
 //! | S049 | Fact typed with a concept that can have no instance | `facts` (concept side: `types.rs`) |
 //! | S053 | `unitdef` whose reference never resolves (unknown / calendar unit, broken reference, cycle) | `temporal_units` |
+//! | S056 | Fact value arithmetic that cannot be computed (division by zero, overflow, string / date operand) | `temporal_units` |
+//!
+//! S054 / S055 are Agrafe (Form IR) codes, not emitted here.
 //!
 //! Not emitted here: S041 (Agrafe, splash-web `validation::EQUIV_DIAG_CODE`:
 //! asserted `C` fails a part of its `equivalent to`), and the `types.rs` codes

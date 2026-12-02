@@ -265,3 +265,68 @@ fn symmetric_link_on_another_fact_does_not_count() {
         ["missing required field `link` in fact `x` (type `Truc`)"]
     );
 }
+
+// ── fact value arithmetic (1557 C) ───────────────────────────────────────
+
+const ORDER_FX: &str = "concept Order:\n  has total: int\n  has weight: mass\n  has xs: list of int\n\n";
+
+/// (code, message) of `lines` on a fact `o a Order`, minus S010 (the fact
+/// sets only the fields under test).
+fn fx(lines: &str) -> Vec<(String, String)> {
+    let file = parse(&format!("{ORDER_FX}fact o a Order\n{lines}"));
+    let index = make_index(&file);
+    let resolved = make_resolved(&file, &index);
+    validate(&file, &index, &resolved)
+        .into_iter()
+        .filter(|d| d.code != DiagnosticCode::MISSING_REQUIRED_VALUE)
+        .map(|d| (d.code.code_str().to_string(), d.message))
+        .collect()
+}
+
+fn count(d: &[(String, String)], code: &str) -> usize {
+    d.iter().filter(|(c, _)| c == code).count()
+}
+
+#[test]
+fn fact_expr_variable_is_s006() {
+    let d = fx("  total ?x + 1\n");
+    assert_eq!(count(&d, "S006"), 1, "{d:?}");
+    assert!(d.iter().any(|(c, m)| c == "S006" && m.contains("`?x`")), "{d:?}");
+}
+#[test]
+fn fact_expr_div_by_zero_is_s056() {
+    let d = fx("  total 1 / 0\n");
+    assert_eq!(count(&d, "S056"), 1, "{d:?}");
+    assert_eq!(count(&d, "S007") + count(&d, "S008"), 0, "{d:?}");
+}
+#[test]
+fn fact_expr_inverse_div_by_zero_is_s056() {
+    let d = fx("  is total of 1 / 0\n");
+    assert_eq!(count(&d, "S056"), 1, "{d:?}");
+}
+#[test]
+fn fact_expr_dimension_mismatch_is_s008() {
+    let d = fx("  weight 2 * quantity(3 m)\n");
+    assert_eq!(count(&d, "S008"), 1, "{d:?}");
+}
+#[test]
+fn fact_expr_bare_number_on_quantity_is_s008() {
+    let d = fx("  weight 2 * 3\n");
+    assert!(d.iter().any(|(c, m)| c == "S008" && m.contains("a bare number")), "{d:?}");
+}
+#[test]
+fn fact_expr_incommensurable_units_is_s007() {
+    let d = fx("  weight quantity(1 kg) + quantity(1 m)\n");
+    assert_eq!(count(&d, "S007"), 1, "{d:?}");
+}
+#[test]
+fn fact_expr_clean() {
+    let d = fx("  total 2 * 21\n  weight 2 * quantity(21 kg)\n");
+    assert!(d.is_empty(), "{d:?}");
+}
+#[test]
+fn fact_expr_on_list_field_is_s032() {
+    // a scalar expression on a `list of` field: same S032 as a scalar literal
+    let d = fx("  xs 1 + 2\n");
+    assert_eq!(count(&d, "S032"), 1, "{d:?}");
+}

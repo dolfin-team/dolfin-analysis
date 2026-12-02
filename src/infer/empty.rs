@@ -213,7 +213,7 @@ impl TypeIndex {
     /// Known limitation: a range name is a `Quantity` only when no concept
     /// has that name (`Scope::values`), so a package concept `Mass` and the
     /// datatype `mass` read as resource vs literal.
-    fn intersect(&self, a: ValueType, b: ValueType) -> Option<ValueType> {
+    pub(crate) fn intersect(&self, a: ValueType, b: ValueType) -> Option<ValueType> {
         use ValueType::*;
         let duration = || dolfin_units::named_dimension(DURATION_DIMENSION);
         match (a, b) {

@@ -138,6 +138,9 @@ impl FactGraph {
     fn value(&mut self, idx: &TypeIndex, scope: &Scope, v: &FactValue) -> AssertedValue {
         match v {
             FactValue::Literal { value, .. } => AssertedValue::Literal(primitive(value)),
+            // ponytail: not folded (no unit registry here), so an expression
+            // narrows inferred types less than the equivalent literal.
+            FactValue::Expr { .. } => AssertedValue::Literal(None),
             // `:Name` is the package namespace, which declares no facts.
             FactValue::Reference { qualifier: None, .. } => AssertedValue::Literal(None),
             FactValue::Reference { qualifier, name, .. } => self.fact(scope, qualifier.as_deref(), name),

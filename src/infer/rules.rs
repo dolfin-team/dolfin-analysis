@@ -4,14 +4,15 @@
 
 use std::collections::HashMap;
 
+use dolfin_units::{classify_dimension, Dimensions, QuantityClass};
 use rowl::{
-    Constraint, ConstraintBlock, Expr, Object, OntologyFile, Pattern, PropertyPattern, QualifiedName, QueryClause,
-    QueryDef, Subject, SubjectPattern, ThenItem,
+    BinaryOp, Constraint, ConstraintBlock, Expr, Literal, Object, OntologyFile, Pattern, PrimitiveKind, PropertyPattern,
+    QualifiedName, QueryClause, QueryDef, Subject, SubjectPattern, ThenItem,
 };
 
 use super::facts::{FactGraph, primitive};
 use super::node::{AssertedValue, NodeId, TypeGraph};
-use super::{Scope, TypeIndex};
+use super::{Scope, TypeIndex, ValueType};
 
 #[derive(Debug, Default, Clone)]
 pub struct RuleGraph {
@@ -21,6 +22,8 @@ pub struct RuleGraph {
     /// Start offset of an anonymous node's source (constraint block, query
     /// subject block or subject-less pattern) → node.
     blocks: HashMap<usize, NodeId>,
+    /// `?m = <expr>` lines: variable → its expression.
+    binds: HashMap<String, Expr>,
 }
 
 impl RuleGraph {
@@ -94,6 +97,164 @@ impl RuleGraph {
     pub fn block_node(&self, block: &ConstraintBlock) -> Option<NodeId> {
         self.blocks.get(&block.span.as_ref()?.start.offset).copied()
     }
+
+    /// The declared ranges of every property `var` is the value of.
+    pub fn value_ranges<'i>(&self, idx: &'i TypeIndex, var: &str) -> Vec<&'i ValueType> {
+        let Some(n) = self.var_node(var) else { return Vec::new() };
+        self.graph
+            .nodes()
+            .iter()
+            .flat_map(|s| &s.assertions)
+            .filter(|a| a.value == AssertedValue::Node(n))
+            .flat_map(|a| a.props.iter().flat_map(|&p| idx.range(p)))
+            .collect()
+    }
+
+    /// The dimension of the quantities `var` holds, from the ranges of the
+    /// properties it is the value of: a dimension (`has d: Length`, `mass`)
+    /// settles it, `Ok(None)` when it holds no quantities, `Err` for two
+    /// dimensions. Any other range is not a quantity.
+    pub fn quantity_dimension(&self, idx: &TypeIndex, var: &str) -> Result<Option<Dimensions>, String> {
+        let mut dims = Vec::new();
+        for v in self.value_ranges(idx, var) {
+            match v {
+                ValueType::Class(c) => {
+                    let name = idx.class_name(*c);
+                    dims.extend(dolfin_units::named_dimension(name.rsplit('.').next().unwrap_or(name)));
+                }
+                ValueType::Quantity(name) => dims.extend(dolfin_units::named_dimension(name)),
+                ValueType::Primitive(_) => {}
+            }
+        }
+        let first = dims.first().cloned();
+        dims.retain(|d| Some(d) != first.as_ref());
+        match (first, dims.is_empty()) {
+            (None, _) => Ok(None),
+            (Some(d), true) => Ok(Some(d)),
+            _ => Err(format!("`{var}` holds quantities of different dimensions: they cannot be aggregated")),
+        }
+    }
+
+    /// The expression of `var` when a `?var = …` line binds it.
+    pub fn bind_expr(&self, var: &str) -> Option<&Expr> {
+        self.binds.get(var)
+    }
+
+    /// The value type of `var`: computed from its `?var = …` line, else the
+    /// one non-class range every property it is the value of agrees on.
+    /// Durations and dimensionless quantities read as `duration` / `float`.
+    pub fn value_type(&self, idx: &TypeIndex, var: &str) -> Option<ValueType> {
+        self.value_type_within(idx, var, self.binds.len())
+    }
+
+    /// The value type of node `n` when a `?var = …` line binds it.
+    pub fn bound_node_type(&self, idx: &TypeIndex, n: NodeId) -> Option<ValueType> {
+        let var = self.binds.keys().find(|v| self.var_node(v) == Some(n))?;
+        self.value_type(idx, var)
+    }
+
+    /// The value type of `e` (an arithmetic object); `None` when an operand's is unknown.
+    pub fn expr_value_type(&self, idx: &TypeIndex, e: &Expr) -> Option<ValueType> {
+        self.expr_type(idx, e, self.binds.len())
+    }
+
+    /// `depth`: binds still to follow. A chain without a cycle follows each
+    /// bind at most once; a cyclic one (`?n = ?n + 1`, an S006 error) stops.
+    fn value_type_within(&self, idx: &TypeIndex, var: &str, depth: usize) -> Option<ValueType> {
+        if let Some(e) = self.binds.get(var) {
+            return self.expr_type(idx, e, depth.checked_sub(1)?);
+        }
+        let mut ranges = self.value_ranges(idx, var).into_iter().filter(|v| !matches!(v, ValueType::Class(_)));
+        let first = *ranges.next()?;
+        ranges.all(|v| *v == first).then(|| normalize(first))
+    }
+
+    fn expr_type(&self, idx: &TypeIndex, e: &Expr, depth: usize) -> Option<ValueType> {
+        use PrimitiveKind::{Date, DateTime, Duration, Float, Int};
+        use ValueType::{Primitive as P, Quantity as Q};
+        match e {
+            Expr::Literal { value: lit @ Literal::Quantity { .. }, .. } => {
+                let q = lit.resolve_quantity()?.ok()?;
+                Some(of_class(classify_dimension(q.dimensions))?)
+            }
+            Expr::Literal { value, .. } => primitive(value).map(P),
+            Expr::Variable { name, .. } => self.value_type_within(idx, name, depth),
+            Expr::UnaryOp { operand, .. } => self.expr_type(idx, operand, depth),
+            Expr::BinaryOp { op, left, right, .. } => {
+                let (a, b) = (self.expr_type(idx, left, depth)?, self.expr_type(idx, right, depth)?);
+                let num = |v: ValueType| matches!(v, P(Int | Float));
+                let same_dim = |x: &str, y: &str| dolfin_units::named_dimension(x) == dolfin_units::named_dimension(y);
+                match (op, a, b) {
+                    (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul, P(Int), P(Int)) => Some(P(Int)),
+                    (_, a, b) if num(a) && num(b) => Some(P(Float)),
+                    (BinaryOp::Add | BinaryOp::Sub, Q(x), Q(y)) if same_dim(x, y) => Some(a),
+                    (BinaryOp::Mul | BinaryOp::Div, Q(_) | P(Duration), n) if num(n) => Some(a),
+                    (BinaryOp::Mul, n, Q(_) | P(Duration)) if num(n) => Some(b),
+                    (BinaryOp::Sub, P(Date), P(Date)) | (BinaryOp::Sub, P(DateTime), P(DateTime)) => Some(P(Duration)),
+                    (BinaryOp::Add | BinaryOp::Sub, P(Date | DateTime | Duration), P(Duration)) => Some(a),
+                    (BinaryOp::Add, P(Duration), P(Date | DateTime)) => Some(b),
+                    _ => None,
+                }
+            }
+            // In arithmetic `now()` is the instant.
+            Expr::Now { .. } => Some(P(DateTime)),
+            Expr::Focus { .. } => None,
+        }
+    }
+}
+
+/// Why `a <op> b` can never compute, when one side is a date, date_time,
+/// time or duration (what retox's temporal `math:sum` / `math:difference`
+/// refuse): `None` when the pair works or neither side is temporal.
+pub fn temporal_mismatch(op: BinaryOp, a: ValueType, b: ValueType) -> Option<String> {
+    use PrimitiveKind::{Date, DateTime, Duration, Float, Int, Time};
+    use ValueType::Primitive as P;
+    let instant = |v| matches!(v, P(Date | DateTime | Time));
+    let temporal = |v| instant(v) || v == P(Duration);
+    if !temporal(a) && !temporal(b) {
+        return None;
+    }
+    let name = |v: ValueType| if let P(k) = v { k.name() } else { "?" };
+    let (la, lb) = (name(a), name(b));
+    Some(match (op, a, b) {
+        (BinaryOp::Mul | BinaryOp::Div, ..) => "`*` and `/` do not apply to dates, times or durations".to_owned(),
+        (_, P(Int | Float), _) | (_, _, P(Int | Float)) => {
+            "a date, time or duration does not combine with a plain number: write a `duration(…)`".to_owned()
+        }
+        (_, x, y) if instant(x) && instant(y) && x != y => format!("`{la}` and `{lb}` do not combine"),
+        (BinaryOp::Add, x, y) if instant(x) && instant(y) => {
+            format!("two `{la}` values cannot be added: subtract them for a duration")
+        }
+        (BinaryOp::Sub, P(Duration), y) if instant(y) => format!("a `{lb}` cannot be subtracted from a duration"),
+        _ => return None,
+    })
+}
+
+/// A duration quantity reads as `duration`, a dimensionless one as `float`.
+fn normalize(v: ValueType) -> ValueType {
+    match v {
+        ValueType::Quantity(name) => dolfin_units::named_dimension(name)
+            .and_then(|d| of_class(classify_dimension(d)))
+            .unwrap_or(v),
+        v => v,
+    }
+}
+
+fn of_class(c: QuantityClass) -> Option<ValueType> {
+    Some(match c {
+        QuantityClass::Duration => ValueType::Primitive(PrimitiveKind::Duration),
+        QuantityClass::Dimensionless => ValueType::Primitive(PrimitiveKind::Float),
+        QuantityClass::Unit(d) => ValueType::Quantity(dolfin_units::dimension_label(&d)?),
+    })
+}
+
+/// How a value type reads in hover and diagnostics (`float`, `mass`, `Person`).
+pub fn value_type_label(vt: &ValueType, idx: &TypeIndex) -> String {
+    match vt {
+        ValueType::Primitive(k) => k.name().to_owned(),
+        ValueType::Quantity(name) => name.to_lowercase(),
+        ValueType::Class(c) => idx.class_name(*c).to_owned(),
+    }
 }
 
 struct Builder<'a> {
@@ -123,6 +284,7 @@ impl<'a> Builder<'a> {
                 }
                 QueryClause::ExistenceBlock(eb) => self.clauses(&eb.clauses, primary),
                 QueryClause::AggregationQuery(aq) => self.clauses(&aq.sub_clauses, primary),
+                QueryClause::Bind(b) => self.bind(&b.variable, &b.expr),
                 QueryClause::Composition(_) | QueryClause::BooleanFilter(_) => {}
             }
         }
@@ -237,9 +399,16 @@ impl<'a> Builder<'a> {
                 }
                 self.constrain(v, block);
             }
+            Pattern::Bind { variable, expr, .. } => self.bind(variable, expr),
             // Not rendered in N3 either.
             Pattern::Quantified { .. } | Pattern::QueryCall { .. } => {}
         }
+    }
+
+    /// `?m = <expr>`: `?m` is a plain value node, typed by its expression.
+    fn bind(&mut self, variable: &str, expr: &Expr) {
+        self.var(variable);
+        self.rg.binds.insert(variable.to_owned(), expr.clone());
     }
 
     fn triple(&mut self, subject: &Subject, property: &QualifiedName, object: &Object) {
@@ -402,6 +571,33 @@ mod tests {
         assert_eq!(pick(rg.var_node("?p")), Some("animal.name"));
         assert_eq!(pick(rg.var_node("?o")), Some("person.name"));
         assert!(rg.var_node("?n").is_some());
+    }
+
+    /// `?m = <expr>` lines are typed from their operands.
+    #[test]
+    fn bind_value_types() {
+        use rowl::PrimitiveKind::{Date, Duration, Float, Int};
+        let src = "concept Order:\n  has price: float\n  has cost: float\n  has n: int\n  has k: int\n  \
+                   has gross: mass\n  has tare: mass\n  has start: date\n  has stop: date\n  has wait: duration\n\
+                   rule r:\n  match:\n    ?o price ?p\n    ?o cost ?c\n    ?o n ?n\n    ?o k ?k\n    ?o gross ?g\n    \
+                   ?o tare ?t\n    ?o start ?s\n    ?o stop ?e\n    ?o wait ?w\n    \
+                   ?a = ?p - ?c\n    ?b = ?n + ?k\n    ?d = ?n / ?k\n    ?f = ?g - ?t\n    ?h = ?e - ?s\n    \
+                   ?i = ?s + duration(30d)\n    ?j = ?w + ?w\n    ?l = -?a\n  then:\n    ?o a Order\n";
+        let r = parse_ontology(src);
+        let file = r.ontology.clone().unwrap_or_else(|| panic!("{:?}", r.errors()));
+        let ns = QualifiedName::default();
+        let idx = TypeIndex::build([(&ns, &file)]);
+        let Declaration::Rule(rule) = &file.declarations[1] else { unreachable!() };
+        let rg = RuleGraph::build(&idx, &FactGraph::default(), &ns, &file, &rule.match_block.patterns, &[]);
+        let ty = |v: &str| rg.value_type(&idx, v);
+        assert_eq!(ty("?a"), Some(ValueType::Primitive(Float)));
+        assert_eq!(ty("?b"), Some(ValueType::Primitive(Int)));
+        assert_eq!(ty("?d"), Some(ValueType::Primitive(Float)));
+        assert_eq!(ty("?f").map(|v| value_type_label(&v, &idx)), Some("mass".to_owned()));
+        assert_eq!(ty("?h"), Some(ValueType::Primitive(Duration)));
+        assert_eq!(ty("?i"), Some(ValueType::Primitive(Date)));
+        assert_eq!(ty("?j"), Some(ValueType::Primitive(Duration)));
+        assert_eq!(ty("?l"), Some(ValueType::Primitive(Float)));
     }
 
     #[test]

@@ -9,14 +9,16 @@ use std::collections::HashSet;
 
 use dolfin_diagnostic::{Diagnostic, DiagnosticBuilder, DiagnosticCode, FixSuggestion};
 use dolfin_units::UnitRegistry;
-use rowl::{Constraint, ConstraintBlock, Object, OntologyFile, Pattern, QualifiedName, Subject, ThenItem};
+use rowl::{Constraint, ConstraintBlock, Expr, Object, OntologyFile, Pattern, QualifiedName, Subject, ThenItem};
 
 use crate::index::SymbolIndex;
+use crate::infer::{facts::FactGraph, rules::{temporal_mismatch, value_type_label, RuleGraph}, TypeIndex, ValueType};
+use rowl::error::Span;
 use super::{
     check_property_qname, patterns::check_pattern_annotations, prop_last,
     rule_vars::{
-        check_then_object, check_then_subject, collect_comparison_reads, collect_filter_read_vars, collect_pattern_vars,
-        unbound_diag,
+        check_bind, check_then_object, check_then_subject, collect_filter_read_vars, collect_pattern_reads,
+        collect_pattern_vars, report_unbound_reads, Read,
     },
     Ctx,
 };
@@ -171,24 +173,57 @@ fn check_filters(patterns: &[Pattern], bound: &HashSet<String>, ctx: &str, diags
 
 /// S006 for a comparison operand no `match:` line binds (`?two value [ = ?val2 ]`
 /// with `?val2` nowhere else): N3 cannot evaluate it, retox refuses the rule.
-/// One report per variable, at its first use. Line order does not matter:
-/// `bound` is the whole block's (enclosing rules' included).
+/// One report per variable, at its first use. `bound` is the whole block's
+/// (enclosing rules' included); arithmetic values are also order-checked in
+/// [`collect_ordered_arith_reads`].
 /// ponytail: one flat `bound` per rule; a variable bound only inside a `none` /
 /// `all` block and read outside it is not flagged (same as the `then:` check).
 fn check_comparison_reads(patterns: &[Pattern], bound: &HashSet<String>, ctx: &str, diags: &mut Vec<Diagnostic>) {
     let mut reads = Vec::new();
     for p in patterns {
-        collect_comparison_reads(p, &mut reads);
+        collect_pattern_reads(p, &mut reads, true);
     }
-    let mut reported = HashSet::new();
-    for (name, span) in reads {
-        if !bound.contains(&name) && reported.insert(name.clone()) {
-            diags.push(unbound_diag(
-                format!(
-                    "variable `{name}` in {ctx} is only compared, never bound: bind it with another `match:` line (e.g. `?x value {name}`)"
-                ),
-                span,
-            ));
+    report_unbound_reads(
+        reads,
+        |n| bound.contains(n),
+        |name| format!(
+            "variable `{name}` in {ctx} is only read (compared or computed), never bound: bind it with another `match:` line (e.g. `?x value {name}`)"
+        ),
+        diags,
+    );
+}
+
+/// Arithmetic-value reads (`?c total ?n + 1`) of `patterns` whose variable is
+/// bound somewhere in the rule (`all`, plus this scope's lines) but not by an
+/// earlier line (`strict`): pushed to `bad`. The same line does not count. A
+/// `none:` / `all:` / aggregate body is walked in order too, with the outer
+/// earlier lines (and the quantifier's variable) as its start.
+fn collect_ordered_arith_reads(
+    patterns: &[Pattern],
+    strict: &HashSet<String>,
+    all: &HashSet<String>,
+    bad: &mut Vec<Read>,
+) {
+    let mut all = all.clone();
+    for p in patterns {
+        collect_pattern_vars(p, &mut all);
+    }
+    let mut strict = strict.clone();
+    for p in patterns {
+        let mut reads = Vec::new();
+        collect_pattern_reads(p, &mut reads, false);
+        bad.extend(reads.into_iter().filter(|(n, _)| all.contains(n) && !strict.contains(n)));
+        match p {
+            Pattern::Quantified { variable, patterns: body, .. } => {
+                let mut inner = strict.clone();
+                inner.insert(variable.clone());
+                collect_ordered_arith_reads(body, &inner, &all, bad);
+            }
+            Pattern::Aggregate { patterns: body, .. } => collect_ordered_arith_reads(body, &strict, &all, bad),
+            _ => {}
+        }
+        if !matches!(p, Pattern::Quantified { .. }) {
+            collect_pattern_vars(p, &mut strict);
         }
     }
 }
@@ -198,6 +233,292 @@ fn check_comparison_reads(patterns: &[Pattern], bound: &HashSet<String>, ctx: &s
 pub(super) fn check_rule_decl(r: &rowl::ast::RuleDef, cx: &Ctx, diags: &mut Vec<Diagnostic>) {
     let ctx = format!("rule `{}`", r.name);
     check_rule(r, cx.index, cx.file, cx.units, &ctx, &HashSet::new(), &[], diags);
+    check_rule_binds(r, cx, &ctx, &HashSet::new(), &[], diags);
+}
+
+// ── `?m = <expr>` lines ──────────────────────────────────────────────────────
+
+/// Per `?m = <expr>` line of `r` and its nested rules (`outer`: what the
+/// enclosing rules bind, `parents`: their patterns): S006 for an operand no
+/// earlier line binds (a quantifier's inner variables do not count) and for
+/// rebinding a variable any earlier line introduced; S020 for unit-quantity
+/// arithmetic (`?m = …` lines and `then:` values); S008 when a `then:` value takes a computed value outside the
+/// property's range.
+fn check_rule_binds(
+    r: &rowl::ast::RuleDef,
+    cx: &Ctx,
+    ctx: &str,
+    outer: &HashSet<String>,
+    parents: &[Pattern],
+    diags: &mut Vec<Diagnostic>,
+) {
+    let patterns = &r.match_block.patterns;
+    let (mut seen, mut strict) = (outer.clone(), outer.clone());
+    for p in patterns {
+        if let Pattern::Bind { variable, expr, span } = p {
+            check_bind(variable, expr, *span, &seen, &strict, ctx, diags);
+        }
+        collect_pattern_vars(p, &mut seen);
+        if !matches!(p, Pattern::Quantified { .. }) {
+            collect_pattern_vars(p, &mut strict);
+        }
+    }
+    let mut bad = Vec::new();
+    collect_ordered_arith_reads(patterns, outer, outer, &mut bad);
+    report_unbound_reads(
+        bad,
+        |_| false,
+        |n| format!("variable `{n}` in {ctx} is read by an arithmetic value before any line binds it: bind it on an earlier line"),
+        diags,
+    );
+    check_is_p_of_expr(patterns, ctx, diags);
+    let flat = [parents, &patterns[..]].concat();
+    let mut targets = Vec::new();
+    for p in patterns {
+        if let Pattern::Triple { subject, property, object, .. }
+        | Pattern::AnnotatedTriple { subject, property, object, .. } = p
+        {
+            triple_targets(subject, property, object, &mut targets);
+        }
+    }
+    let mut then_targets = Vec::new();
+    for item in &r.then_block.items {
+        if let ThenItem::AssertionTriple { assertion: a, .. } = item {
+            triple_targets(&a.subject, &a.property, &a.object, &mut then_targets);
+        }
+    }
+    targets.extend(then_targets.iter().copied());
+    if !targets.is_empty() || patterns.iter().any(|p| matches!(p, Pattern::Bind { .. })) {
+        let types = cx.types();
+        let ns = QualifiedName::default();
+        let rg = RuleGraph::build(types, &FactGraph::default(), &ns, cx.file, &flat, &r.then_block.items);
+        for p in patterns {
+            if let Pattern::Bind { variable, expr, span } = p {
+                check_bind_arith(&format!("`{variable} = …`"), expr, *span, &rg, types, ctx, diags);
+            }
+        }
+        // A computed `then:` value over unit quantities: N3 refuses the rule
+        // in `render_object` with the same verdict.
+        for &(_, e, span) in &then_targets {
+            check_bind_arith(&format!("`{e}`"), e, span, &rg, types, ctx, diags);
+        }
+        check_expr_ranges(r, &targets, &rg, types, cx.file, &ns, diags);
+    }
+    for item in &r.then_block.items {
+        if let ThenItem::NestedRule { rule } = item {
+            check_rule_binds(rule, cx, ctx, &seen, &flat, diags);
+        }
+    }
+}
+
+/// Checks one arithmetic value (`what`: the line, e.g. `` `?m = …` `` or a
+/// `then:` value): S020 for arithmetic over unit quantities, the same verdict
+/// as the N3 / SPARQL refusal ([`dolfin_query::quantity_operand`]); S008 for
+/// a temporal pair that never computes ([`check_temporal_arith`]).
+pub(super) fn check_bind_arith(
+    what: &str,
+    expr: &Expr,
+    span: Option<rowl::error::Span>,
+    rg: &RuleGraph,
+    types: &TypeIndex,
+    ctx: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    check_temporal_arith(what, expr, span, rg, types, ctx, diags);
+    if dolfin_query::quantity_operand(expr, &|v| rg.quantity_dimension(types, v)) == Ok(true) {
+        diags.push(
+            DiagnosticBuilder::warning(
+                DiagnosticCode::N3_NOT_EMITTED,
+                format!("{what} in {ctx}: {}", dolfin_query::QUANTITY_ARITH),
+            )
+            .span_opt(span)
+            .build(),
+        );
+    }
+}
+
+/// S008 for the first operator of `expr` whose operand types are known and
+/// never combine ([`temporal_mismatch`]: `date + date`, `duration - date`,
+/// `date` with `date_time`, a date with a plain number, `*` / `/` on dates).
+/// Unknown operand types stay silent; the rule then binds nothing at run time.
+fn check_temporal_arith(
+    what: &str,
+    expr: &Expr,
+    span: Option<Span>,
+    rg: &RuleGraph,
+    types: &TypeIndex,
+    ctx: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::BinaryOp { op, left, right, span: own, .. } => {
+                let pair = rg.expr_value_type(types, left).zip(rg.expr_value_type(types, right));
+                if let Some(why) = pair.and_then(|(a, b)| temporal_mismatch(*op, a, b)) {
+                    let msg = format!("{what} in {ctx}: `{e}` never computes: {why}");
+                    diags.push(
+                        DiagnosticBuilder::warning(DiagnosticCode::DIMENSION_MISMATCH, msg).span_opt(own.or(span)).build(),
+                    );
+                    return;
+                }
+                stack.extend([&**left, &**right]);
+            }
+            Expr::UnaryOp { operand, .. } => stack.push(operand),
+            _ => {}
+        }
+    }
+}
+
+/// An arithmetic value (`?n + 1`) written as `property`'s object: its type is
+/// range-checked by [`range_mismatch`].
+pub(super) type ExprTarget<'a> = (&'a QualifiedName, &'a Expr, Option<Span>);
+
+/// `object` of `property` when it is arithmetic, or the arithmetic values in
+/// its `[ … ]` block. Inline literals are left to the literal checks.
+pub(super) fn object_targets<'a>(property: &'a QualifiedName, object: &'a Object, out: &mut Vec<ExprTarget<'a>>) {
+    match object {
+        Object::Literal { value, span } if !dolfin_query::is_inline_literal(value) => out.push((property, value, *span)),
+        Object::Constraint { block } => expr_targets_in_block(block, out),
+        _ => {}
+    }
+}
+
+/// The arithmetic `PropertyValue`s of `block` and its nested blocks.
+/// `is p of <expr>` is skipped: `p`'s range is not the subject's.
+pub(super) fn expr_targets_in_block<'a>(block: &'a ConstraintBlock, out: &mut Vec<ExprTarget<'a>>) {
+    rowl::ast::walk::walk_block(block, &mut |c| {
+        if let Constraint::PropertyValue { property, value: value @ Object::Literal { .. }, .. } = c {
+            object_targets(property, value, out);
+        }
+    });
+}
+
+fn triple_targets<'a>(subject: &'a Subject, property: &'a QualifiedName, object: &'a Object, out: &mut Vec<ExprTarget<'a>>) {
+    if let Subject::Constraint { block, .. } = subject {
+        expr_targets_in_block(block, out);
+    }
+    object_targets(property, object, out);
+}
+
+/// S008 error for `?c is p of <expr>` (top level, in a block, in a body): a
+/// computed value is never the subject of a triple, so the line matches
+/// nothing. A plain literal is left as it was (todo 1555).
+fn check_is_p_of_expr(patterns: &[Pattern], ctx: &str, diags: &mut Vec<Diagnostic>) {
+    let mut found = Vec::new();
+    is_p_of_exprs(patterns, &mut found);
+    for (property, value, span) in found {
+        diags.push(
+            DiagnosticBuilder::error(
+                DiagnosticCode::DIMENSION_MISMATCH,
+                format!(
+                    "`is {property} of {value}` in {ctx}: a computed value is never the subject of `{property}`, this line matches nothing; write `?x {property} ?v` and compare `?v`"
+                ),
+            )
+            .span_opt(span)
+            .build(),
+        );
+    }
+}
+
+/// The `is p of <expr>` lines and block constraints of `patterns`, bodies included.
+fn is_p_of_exprs<'a>(patterns: &'a [Pattern], out: &mut Vec<ExprTarget<'a>>) {
+    let push = |property: &'a QualifiedName, value: &'a Object, out: &mut Vec<ExprTarget<'a>>| {
+        if let Object::Literal { value, span } = value {
+            if !dolfin_query::is_inline_literal(value) {
+                out.push((property, value, *span));
+            }
+        }
+    };
+    let in_block = |b: &'a ConstraintBlock, out: &mut Vec<ExprTarget<'a>>| {
+        rowl::ast::walk::walk_block(b, &mut |c| {
+            if let Constraint::Inverse { property, value, .. } = c {
+                push(property, value, out);
+            }
+        })
+    };
+    for p in patterns {
+        match p {
+            Pattern::Inverse { subject, property, object, .. } => {
+                push(property, object, out);
+                if let Subject::Constraint { block, .. } = subject {
+                    in_block(block, out);
+                }
+            }
+            Pattern::Triple { subject, object, .. } | Pattern::AnnotatedTriple { subject, object, .. } => {
+                if let Subject::Constraint { block, .. } = subject {
+                    in_block(block, out);
+                }
+                if let Object::Constraint { block } = object {
+                    in_block(block, out);
+                }
+            }
+            Pattern::Quantified { patterns, .. } | Pattern::Aggregate { patterns, .. } => is_p_of_exprs(patterns, out),
+            _ => {}
+        }
+    }
+}
+
+/// S008 when `vt` fits no declared range of `property`. Primitive into
+/// primitive is directional (`int` into `float` fits, `float` into `int` does
+/// not); any other pair must intersect. An empty range fits.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn range_mismatch(
+    types: &TypeIndex,
+    file: &OntologyFile,
+    ns: &QualifiedName,
+    property: &QualifiedName,
+    vt: ValueType,
+    what: &str,
+    span: Option<Span>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let fits = |t: &ValueType| match (vt, *t) {
+        (ValueType::Primitive(a), ValueType::Primitive(b)) => crate::infer::node::primitive_fits(a, b),
+        (_, t) => types.intersect(vt, t).is_some(),
+    };
+    for p in types.props_for(ns, file, property) {
+        let range = types.range(p);
+        if !range.is_empty() && !range.iter().any(fits) {
+            let shown: Vec<String> = range.iter().map(|t| value_type_label(t, types)).collect();
+            diags.push(
+                DiagnosticBuilder::warning(
+                    DiagnosticCode::DIMENSION_MISMATCH,
+                    format!("`{property}` holds {}, {what} computes {}", shown.join(" or "), value_type_label(&vt, types)),
+                )
+                .span_opt(span)
+                .build(),
+            );
+        }
+    }
+}
+
+/// S008 for a computed value whose type fits no declared range of its
+/// property: `then: ?s p ?m` with `?m` from a `?m = …` line, and arithmetic
+/// objects (`targets`) of `match:` and `then:`. An unknown type is silent.
+fn check_expr_ranges(
+    r: &rowl::ast::RuleDef,
+    targets: &[ExprTarget],
+    rg: &RuleGraph,
+    types: &TypeIndex,
+    file: &OntologyFile,
+    ns: &QualifiedName,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for item in &r.then_block.items {
+        let ThenItem::AssertionTriple { assertion: a, .. } = item else { continue };
+        let Object::Variable { name, span } = &a.object else { continue };
+        if rg.bind_expr(name).is_none() {
+            continue;
+        }
+        let Some(vt) = rg.value_type(types, name) else { continue };
+        range_mismatch(types, file, ns, &a.property, vt, &format!("`{name} = …`"), *span, diags);
+    }
+    for &(property, e, span) in targets {
+        if let Some(vt) = rg.expr_value_type(types, e) {
+            range_mismatch(types, file, ns, property, vt, &format!("`{e}`"), span, diags);
+        }
+    }
 }
 
 fn check_rule(
@@ -356,7 +677,7 @@ fn check_rule_pattern(
             }
         }
         Pattern::Filter { block, .. } => check_constraint_block(block, index, file, ctx, diags),
-        Pattern::Type { .. } | Pattern::QueryCall { .. } => {}
+        Pattern::Type { .. } | Pattern::QueryCall { .. } | Pattern::Bind { .. } => {}
     }
 }
 

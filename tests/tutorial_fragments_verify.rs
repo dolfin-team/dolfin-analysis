@@ -83,3 +83,23 @@ fn cardinality_docs_state_new_default() {
     assert!(!CH06_MD.contains("(0 to 1)"));
     assert!(CH06_MD.contains("Required (1 to"));
 }
+
+/// syntax.md "Computing values": every ```dolfin block is a complete file that
+/// parses and analyzes with no error-severity diagnostic (warnings pass).
+#[test]
+fn syntax_computing_values_examples_check() {
+    let start = SYNTAX_MD
+        .find("## Computing values")
+        .expect("no `## Computing values` section");
+    let sec = &SYNTAX_MD[start..];
+    let sec = &sec[..sec.find("\n## ").unwrap_or(sec.len())];
+    let blocks: Vec<&str> = sec
+        .split("```dolfin\n")
+        .skip(1)
+        .map(|b| b.split("\n```").next().unwrap())
+        .collect();
+    assert_eq!(blocks.len(), 3, "expected 3 dolfin blocks in Computing values, got {blocks:#?}");
+    for (i, b) in blocks.iter().enumerate() {
+        check(&format!("syntax Computing values #{}", i + 1), &[b]);
+    }
+}

@@ -289,7 +289,7 @@ fn collect_fact_value(value: &FactValue, target: Target, out: &mut Vec<Span>) {
                 collect_fact_value(i, target, out);
             }
         }
-        FactValue::Literal { .. } => {}
+        FactValue::Literal { .. } | FactValue::Expr { .. } => {}
     }
 }
 
@@ -689,6 +689,8 @@ fn collect_pattern(p: &Pattern, target: Target, out: &mut Vec<Span>) {
             }
         }
         Pattern::Filter { block, .. } => collect_constraint_block(block, target, out),
+        // Variables and literals only: no named symbols.
+        Pattern::Bind { .. } => {}
         Pattern::Quantified { patterns, constraint, .. } => {
             for inner in patterns {
                 collect_pattern(inner, target, out);
@@ -788,7 +790,7 @@ fn collect_query_clauses(clauses: &[QueryClause], target: Target, out: &mut Vec<
             QueryClause::InverseTriple(it) => collect_inverse_triple(it, target, out),
             QueryClause::AggregationQuery(aq) => collect_aggregation(aq, target, out),
             // Boolean filters compare variables and literals — no named symbols.
-            QueryClause::BooleanFilter(_) => {}
+            QueryClause::BooleanFilter(_) | QueryClause::Bind(_) => {}
         }
     }
 }

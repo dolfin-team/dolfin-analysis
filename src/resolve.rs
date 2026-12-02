@@ -160,8 +160,8 @@ fn resolve_fact_value(value: &FactValue, cx: &Scope, out: &mut ResolvedFile) {
             resolve_fact_value(target, cx, out);
             resolve_fact_assertions(annotations, cx, out);
         }
-        // Literals, `:x` references and named values name no type or property.
-        FactValue::Literal { .. } | FactValue::Reference { .. } | FactValue::Named { .. } => {}
+        // Literals, expressions, `:x` references and named values name no type or property.
+        FactValue::Literal { .. } | FactValue::Expr { .. } | FactValue::Reference { .. } | FactValue::Named { .. } => {}
     }
 }
 

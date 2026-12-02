@@ -16,6 +16,25 @@ fn make_resolved(file: &OntologyFile, index: &SymbolIndex) -> crate::resolve::Re
     crate::resolve::resolve_file(file, index)
 }
 
+/// The S006 diagnostics of `src`.
+fn unbound(src: &str) -> Vec<Diagnostic> {
+    let file = parse(src);
+    let index = make_index(&file);
+    let resolved = make_resolved(&file, &index);
+    validate(&file, &index, &resolved)
+        .into_iter()
+        .filter(|d| d.code == DiagnosticCode::UNBOUND_VARIABLE)
+        .collect()
+}
+
+/// The diagnostics of `src` with `code`.
+fn with_code(src: &str, code: DiagnosticCode) -> Vec<Diagnostic> {
+    let file = parse(src);
+    let index = make_index(&file);
+    let resolved = make_resolved(&file, &index);
+    validate(&file, &index, &resolved).into_iter().filter(|d| d.code == code).collect()
+}
+
 const TRUC: &str = "\
 concept Truc:
   has link: one Truc

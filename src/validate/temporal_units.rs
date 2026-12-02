@@ -1,10 +1,11 @@
-//! S005 temporal literals, S007 quantity literals, S053 `unitdef`s, S008 fact dimensions.
+//! S005 temporal literals, S007 quantity literals, S053 `unitdef`s, S008 fact
+//! dimensions, S056 fact value arithmetic (with its S006 / S007).
 
 use dolfin_diagnostic::{
     did_you_mean, edit_distance, fuzzy_max_distance, Diagnostic, DiagnosticBuilder, DiagnosticCode,
 };
 use dolfin_units::UnitRegistry;
-use rowl::{Declaration, FactAssertion, FactValue, Literal, OntologyFile};
+use rowl::{Declaration, FactAssertion, FactValue, FoldError, Literal, OntologyFile};
 
 use crate::index::SymbolIndex;
 use super::Ctx;
@@ -14,7 +15,9 @@ use super::Ctx;
 /// compatible dimension (`duration(...)` counts as T¹); a bare
 /// number on such a property is also an error. Properties with no known
 /// dimension (an ordinary `float`, or a `TypeRef::Named` that isn't a
-/// recognised dimension) are not checked here.
+/// recognised dimension) are not checked here. A fact value expression
+/// (`total 2 * 21`) is folded once here: S008 checks the result, and a value
+/// that does not fold is reported (S056 / S006 / S007, `fold_diag`).
 pub(super) fn check_dimensions(f: &rowl::ast::FactDef, cx: &Ctx, diags: &mut Vec<Diagnostic>) {
     check_dimension_assertions(&f.assertions, cx.index, cx.units, diags);
 }
@@ -30,17 +33,13 @@ fn check_dimension_assertions(
             FactAssertion::Property { property, values, .. } => {
                 let expected = index.get(&property.last()).and_then(|s| s.dimension.as_ref());
                 for v in values.iter().flat_map(FactValue::members) {
-                    if let Some(expected) = expected {
-                        check_dimension_value(v, &property.last(), expected, units, diags);
-                    }
+                    check_dimension_value(v, &property.last(), expected, units, diags);
                     check_dimension_assertions(v.nested_assertions(), index, units, diags);
                 }
             }
             FactAssertion::Inverse { property, value, .. } => {
                 let expected = index.get(&property.last()).and_then(|s| s.dimension.as_ref());
-                if let Some(expected) = expected {
-                    check_dimension_value(value, &property.last(), expected, units, diags);
-                }
+                check_dimension_value(value, &property.last(), expected, units, diags);
                 check_dimension_assertions(value.nested_assertions(), index, units, diags);
             }
             FactAssertion::TypeHint { .. } => {}
@@ -48,15 +47,43 @@ fn check_dimension_assertions(
     }
 }
 
+/// S008 on a literal or a folded expression when `expected` is a dimension;
+/// an expression that does not fold is S056 / S006 / S007 (`fold_diag`).
 fn check_dimension_value(
     value: &FactValue,
     property_name: &str,
-    expected: &dolfin_units::Dimensions,
+    expected: Option<&dolfin_units::Dimensions>,
     units: &UnitRegistry,
     diags: &mut Vec<Diagnostic>,
 ) {
-    if let FactValue::Literal { value: lit, span } = value {
-        diags.extend(dimension_mismatch(lit, *span, property_name, expected, units));
+    let (lit, span) = match value {
+        FactValue::Literal { value: lit, span } => (std::borrow::Cow::Borrowed(lit), *span),
+        FactValue::Expr { value: e, span } => match e.fold_constant(units) {
+            Ok(lit) => (std::borrow::Cow::Owned(lit), *span),
+            Err(err) => {
+                diags.push(fold_diag(&err, *span));
+                return;
+            }
+        },
+        _ => return,
+    };
+    if let Some(expected) = expected {
+        diags.extend(dimension_mismatch(&lit, span, property_name, expected, units));
+    }
+}
+
+/// The diagnostic of a fact value expression that does not fold: a variable
+/// is S006, a unit error S007, anything else (division by zero, overflow, a
+/// string or date operand) S056.
+fn fold_diag(err: &FoldError, span: Option<rowl::error::Span>) -> Diagnostic {
+    match err {
+        FoldError::Variable { span: vs, .. } => super::rule_vars::unbound_diag(err.to_string(), vs.or(span)),
+        FoldError::Units(m) => DiagnosticBuilder::error(DiagnosticCode::INVALID_QUANTITY, format!("invalid quantity: {m}"))
+            .span_opt(span)
+            .build(),
+        _ => DiagnosticBuilder::error(DiagnosticCode::INVALID_FACT_EXPR, format!("cannot compute this fact value: {err}"))
+            .span_opt(span)
+            .build(),
     }
 }
 
