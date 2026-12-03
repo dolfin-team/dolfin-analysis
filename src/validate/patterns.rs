@@ -86,7 +86,7 @@ pub(super) fn check_comparison_dimensions(
     diags: &mut Vec<Diagnostic>,
 ) {
     let expected = property
-        .and_then(|p| index.get(&p.last()))
+        .and_then(|p| index.property_or_symbol(p))
         .and_then(|s| s.dimension.as_ref());
     for constraint in &block.constraints {
         match constraint {

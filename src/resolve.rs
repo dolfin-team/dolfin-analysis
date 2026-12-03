@@ -382,7 +382,10 @@ pub(crate) fn imported_property_iri(
 /// A bare name no project file defines, defined by exactly one direct import:
 /// that import's IRI for it. `property` picks properties or other terms.
 fn bare_import_iri(written: &QualifiedName, index: &SymbolIndex, property: bool) -> Option<String> {
-    rowl::package::bare_imported_iri(written, index.imported_ontologies(), property, |s| index.get(s).is_some())
+    rowl::package::bare_imported_iri(written, index.imported_ontologies(), property, |s| {
+        // A project property shadows the import; a same-named rule does not.
+        if property { index.property(s).is_some() } else { index.get(s).is_some() }
+    })
         .map(str::to_owned)
 }
 

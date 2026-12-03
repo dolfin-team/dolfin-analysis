@@ -167,6 +167,10 @@ fn rule_head_props(then: &ThenBlock, out: &mut Vec<String>) {
 #[derive(Debug, Default, Clone)]
 struct FileSymbols {
     symbols: HashMap<String, Symbol>,
+    /// Every property the file declares (top-level `property`, `has` fields,
+    /// reified annotations, plus `<stem>.<name>` aliases), kept apart from
+    /// `symbols`: a rule/query/fact/concept of the same name never shadows it (S004).
+    properties: HashMap<String, Symbol>,
     /// `unitdef` declarations; project-wide, see [`SymbolIndex::units`].
     units: Vec<UnitDef>,
     /// The file's queries by name, for what an `export` reads
@@ -322,10 +326,7 @@ impl FileSymbols {
     /// don't clobber an existing one.
     fn insert_has_fields(&mut self, kind: &str, owner: &str, fields: &[rowl::HasDeclaration], path: Option<&str>) {
         for has in fields {
-            if self.symbols.contains_key(&has.name) {
-                continue;
-            }
-            self.insert(Symbol {
+            let sym = Symbol {
                 name: has.name.clone(),
                 kind: SymbolKind::Property,
                 definition_span: has.span,
@@ -333,12 +334,18 @@ impl FileSymbols {
                 file: path.map(str::to_owned),
                 dimension: dimension_of(&has.type_ref),
                 alias_of: None,
-            });
+            };
+            // keep in sync with self.symbols; not behind the guard below, which
+            // a rule/query/fact declared earlier under that name would trip.
+            self.properties.entry(has.name.clone()).or_insert_with(|| sym.clone());
+            if !self.symbols.contains_key(&has.name) {
+                self.insert(sym);
+            }
         }
     }
 
     fn insert_property(&mut self, p: &PropertyDef, path: Option<&str>) {
-        self.insert(Symbol {
+        let sym = Symbol {
             name: p.name.get().clone(),
             kind: SymbolKind::Property,
             definition_span: p.span,
@@ -346,7 +353,10 @@ impl FileSymbols {
             file: path.map(str::to_owned),
             dimension: p.ranges().next().and_then(dimension_of),
             alias_of: None,
-        });
+        };
+        // keep in sync with self.symbols (a top-level decl beats a `has` field)
+        self.properties.insert(sym.name.clone(), sym.clone());
+        self.insert(sym);
         self.insert_has_fields("annotation", p.name.get(), &p.has, path);
     }
 
@@ -417,6 +427,11 @@ fn dimension_of(type_ref: &TypeRef) -> Option<Dimensions> {
     }
 }
 
+/// `<stem>.<name>` copies of the unqualified `syms`.
+fn qualify<'a>(stem: &str, syms: impl Iterator<Item = &'a Symbol>) -> Vec<Symbol> {
+    syms.filter(|s| !s.name.contains('.')).map(|s| Symbol { name: format!("{stem}.{}", s.name), ..s.clone() }).collect()
+}
+
 // ── SymbolIndex ───────────────────────────────────────────────────────────────
 
 /// Cross-file symbol index.  Supports incremental add / remove of files.
@@ -465,19 +480,15 @@ impl SymbolIndex {
         // stem ("there" from "/path/to/there.dlf" or "file:///path/to/there.dlf"):
         // add `<stem>.<Name>` aliases so qualified cross-file references resolve.
         if let Some(stem) = file_namespace_stem(path, file) {
-            let qualified: Vec<Symbol> = fs
-                .symbols
-                .values()
-                .filter(|s| {
-                    !matches!(s.kind, SymbolKind::Prefix) && s.alias_of.is_none() && !s.name.contains('.')
-                })
-                .map(|s| Symbol {
-                    name: format!("{}.{}", stem, s.name),
-                    ..s.clone()
-                })
-                .collect();
+            let qualified =
+                qualify(&stem, fs.symbols.values().filter(|s| !matches!(s.kind, SymbolKind::Prefix) && s.alias_of.is_none()));
+            let qualified_props = qualify(&stem, fs.properties.values());
             for sym in qualified {
                 fs.insert(sym);
+            }
+            // keep in sync with fs.symbols
+            for sym in qualified_props {
+                fs.properties.insert(sym.name.clone(), sym);
             }
         }
 
@@ -497,18 +508,22 @@ impl SymbolIndex {
         }
     }
 
-    /// Remove all symbols that originated from `path`.
+    /// Remove all symbols that originated from `path` (its `properties` go
+    /// with its `FileSymbols`).
     pub fn remove_file(&mut self, path: &str) {
         if let Some(fs) = self.by_file.remove(path) {
             for name in fs.symbols.keys() {
-                // Only remove from global if no other file re-defines it.
-                let still_elsewhere = self
+                // Another file still defining it takes over the global entry,
+                // so `get` never returns the removed file's symbol.
+                let survivor = self
                     .by_file
                     .values()
-                    .any(|other| other.symbols.get(name).is_some_and(|s| s.alias_of.is_none()));
-                if !still_elsewhere {
-                    self.global.remove(name);
-                }
+                    .find_map(|other| other.symbols.get(name).filter(|s| s.alias_of.is_none()))
+                    .cloned();
+                match survivor {
+                    Some(sym) => self.global.insert(name.clone(), sym),
+                    None => self.global.remove(name),
+                };
             }
         }
     }
@@ -576,6 +591,47 @@ impl SymbolIndex {
     /// Look up a symbol by name in the global (cross-file) scope.
     pub fn get(&self, name: &str) -> Option<&Symbol> {
         self.global.get(name)
+    }
+
+    /// A property named `name` declared by some indexed file, even when a
+    /// rule/query/fact/concept of the same name holds [`get`](Self::get).
+    // ponytail: O(files) per lookup; merge into a global map if S004 shows in profiles.
+    pub fn property(&self, name: &str) -> Option<&Symbol> {
+        self.by_file.values().find_map(|fs| fs.properties.get(name))
+    }
+
+    /// A property declared by the file at `path`, even when a same-named
+    /// rule/query/fact/concept holds [`get_in_file`](Self::get_in_file).
+    pub fn property_in_file(&self, path: &str, name: &str) -> Option<&Symbol> {
+        self.by_file.get(path)?.properties.get(name)
+    }
+
+    /// The property `name` from the declaring file with the smallest path:
+    /// deterministic, unlike [`property`](Self::property) (HashMap order).
+    // ponytail: O(files) per lookup; merge into a sorted global map if it shows in profiles.
+    pub fn property_any_file(&self, name: &str) -> Option<&Symbol> {
+        self.by_file
+            .iter()
+            .filter_map(|(p, fs)| Some((p, fs.properties.get(name)?)))
+            .min_by(|a, b| a.0.cmp(b.0))
+            .map(|(_, s)| s)
+    }
+
+    /// Every property declared by the indexed files (with `<stem>.` aliases;
+    /// a name declared by several files repeats).
+    pub fn properties(&self) -> impl Iterator<Item = &Symbol> {
+        self.by_file.values().flat_map(|fs| fs.properties.values())
+    }
+
+    /// Symbol for a property reference: the property declaration first (so a
+    /// same-named rule/query/fact/concept never hides its `dimension`), then
+    /// the shared symbol; the last segment before the full name.
+    pub fn property_or_symbol(&self, q: &QualifiedName) -> Option<&Symbol> {
+        let (last, full) = (q.last(), q.full());
+        self.property(&last)
+            .or_else(|| self.property(&full))
+            .or_else(|| self.get(&last))
+            .or_else(|| self.get(&full))
     }
 
     /// Look up a symbol restricted to a single file.
@@ -709,9 +765,7 @@ impl SymbolIndex {
 
     /// All names that are valid properties.
     pub fn property_names(&self) -> Vec<&str> {
-        self.global
-            .values()
-            .filter(|s| s.kind == SymbolKind::Property)
+        self.properties()
             .map(|s| s.name.as_str())
             .chain(self.imported.iter().flat_map(|imp| imp.properties.iter().map(|i| rowl::package::iri_local_name(i))))
             .collect::<std::collections::BTreeSet<_>>()

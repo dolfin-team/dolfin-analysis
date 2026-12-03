@@ -83,7 +83,8 @@ pub(crate) fn declare_property_fix(
     }
     let name = property.last();
     // A concept, fact or individual of that name: a field would clash (S002).
-    if index.get(&name).is_some() {
+    // A rule lives in its own namespace and does not clash.
+    if index.get(&name).is_some_and(|s| !matches!(s.kind, SymbolKind::Rule)) {
         return None;
     }
     let (owner_types, ty) = match asserted {

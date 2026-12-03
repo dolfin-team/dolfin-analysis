@@ -62,7 +62,7 @@ use dolfin_units::UnitRegistry;
 use rowl::{Declaration, OntologyFile, QualifiedName};
 
 use crate::{
-    index::{SymbolIndex, SymbolKind},
+    index::SymbolIndex,
     infer::{empty::Emptiness, ClassId, TypeIndex},
     resolve::ResolvedFile,
 };
@@ -315,9 +315,9 @@ pub(crate) fn check_property_qname(
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<usize> {
-    let is_property = |name: &str| {
-        matches!(index.get(name).map(|s| &s.kind), Some(SymbolKind::Property))
-    };
+    // Properties have their own namespace: a same-named rule/query/fact/concept
+    // does not hide one.
+    let is_property = |name: &str| index.property(name).is_some();
     if is_property(&property.last()) || is_property(&property.full()) {
         return None;
     }
@@ -341,7 +341,7 @@ pub(crate) fn check_property_qname(
     let name = property.last();
     // A bare name defined by no project file and by several imports: never
     // guessed (exactly one is accepted above).
-    if property.parts.len() == 1 && index.get(&name).is_none() {
+    if property.parts.len() == 1 && index.property(&name).is_none() {
         match index.imported_property_candidates(&name)[..] {
             [] | [_] => {}
             ref several => {

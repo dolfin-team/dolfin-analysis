@@ -216,7 +216,7 @@ fn check_restrictions(
     diags: &mut Vec<Diagnostic>,
 ) {
     if let TypeRef::Restriction { property, inverse, filler, span } = t {
-        match index.get(&property.last()).or_else(|| index.get(&property.full())) {
+        match index.property_or_symbol(property) {
             Some(sym) if sym.kind == SymbolKind::Property => {
                 if let RestrictionFiller::Compare { value, .. } = filler {
                     match check_compare(property, *inverse, value, sym, &lazies.ti, &lazies.units) {

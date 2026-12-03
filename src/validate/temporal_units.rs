@@ -31,14 +31,14 @@ fn check_dimension_assertions(
     for assertion in assertions {
         match assertion {
             FactAssertion::Property { property, values, .. } => {
-                let expected = index.get(&property.last()).and_then(|s| s.dimension.as_ref());
+                let expected = index.property_or_symbol(property).and_then(|s| s.dimension.as_ref());
                 for v in values.iter().flat_map(FactValue::members) {
                     check_dimension_value(v, &property.last(), expected, units, diags);
                     check_dimension_assertions(v.nested_assertions(), index, units, diags);
                 }
             }
             FactAssertion::Inverse { property, value, .. } => {
-                let expected = index.get(&property.last()).and_then(|s| s.dimension.as_ref());
+                let expected = index.property_or_symbol(property).and_then(|s| s.dimension.as_ref());
                 check_dimension_value(value, &property.last(), expected, units, diags);
                 check_dimension_assertions(value.nested_assertions(), index, units, diags);
             }
