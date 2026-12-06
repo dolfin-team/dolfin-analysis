@@ -1,4 +1,5 @@
-//! Values of fact lines: S004 (with declare fix), S009, S032 `list(...)`, S038 fact edges.
+//! Values of fact lines: S004 (with declare fix), S009, S032 `list(...)`, S038 fact edges,
+//! S057 language tags against the range.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,7 +23,7 @@ pub(super) fn check_fact_assertions(
 ) {
     for assertion in assertions {
         match assertion {
-            FactAssertion::Property { property, values, span } => {
+            FactAssertion::Property { property, values, span, .. } => {
                 let unknown = check_property_qname(property, index, file, ctx, diags);
                 if top_level && unknown.is_some() {
                     // Every value the fact gives this property: one field type fits all.
@@ -41,6 +42,7 @@ pub(super) fn check_fact_assertions(
                 // The range of a direct import's property picks the enum of a bare member.
                 let range = crate::resolve::imported_property_iri(property, file, index)
                     .map_or(&[][..], |iri| rowl::package::imported_range(&iri, index.imported_ontologies()));
+                check_lang_tags(property, values, range, file, types, diags);
                 for v in values {
                     if !top_level {
                         nested_edge_error(v, diags);
@@ -205,6 +207,12 @@ fn check_list_shape(
     let p = property.last();
     let check_literal = |v: &FactValue, diags: &mut Vec<Diagnostic>| {
         if let FactValue::Literal { value, span } = v {
+            // A tag that does not fit is S057's (`check_lang_tags`), not S032's.
+            if let rowl::Literal::String { lang, .. } = value
+                && (lang.is_some() || props.iter().all(|&q| range_is_text(types, q)))
+            {
+                return;
+            }
             if props.iter().any(|&q| !types.literal_fits(q, value)) {
                 diags.push(list_value_error(format!("a member of `{p}` does not fit its element type"), *span));
             }
@@ -237,6 +245,56 @@ fn check_list_shape(
                 }
             }
         }
+    }
+}
+
+fn range_is_text(types: &crate::infer::TypeIndex, p: crate::infer::PropId) -> bool {
+    use rowl::PrimitiveKind::{LangString, String as Str};
+    types.range(p).iter().any(|t| matches!(t, crate::infer::ValueType::Primitive(Str | LangString)))
+}
+
+/// **S057** — language tags against the property's range (clarification.md,
+/// "Language tag and range"): `string` takes an optional tag, `langstring`
+/// needs one, any other range takes none. An unknown range (undeclared,
+/// external, empty, a named `rdf:langString`) is not checked. Several ranges:
+/// a tag is fine if any is text; a missing tag is an error only when
+/// `langstring` is a range and `string` is not. `imported`: a direct import's
+/// range, class IRIs only (never text).
+fn check_lang_tags(
+    property: &QualifiedName,
+    values: &[FactValue],
+    imported: &[String],
+    file: &OntologyFile,
+    types: &crate::infer::TypeIndex,
+    diags: &mut Vec<Diagnostic>,
+) {
+    use crate::infer::ValueType::Primitive;
+    use rowl::PrimitiveKind::{LangString, String as Str};
+    let props = types.props_for(&QualifiedName::default(), file, property);
+    let (text, needs_tag, shown) = if !props.is_empty() {
+        if props.iter().any(|&p| types.range(p).is_empty()) {
+            return;
+        }
+        let range: Vec<_> = props.iter().flat_map(|&p| types.range(p)).copied().collect();
+        let has = |k| range.contains(&Primitive(k));
+        let labels: std::collections::BTreeSet<String> =
+            range.iter().map(|t| crate::infer::rules::value_type_label(t, types)).collect();
+        (has(Str) || has(LangString), has(LangString) && !has(Str), labels.into_iter().collect::<Vec<_>>().join(" or "))
+    } else if !imported.is_empty() {
+        let local = |i: &String| i.rsplit(['#', '/']).next().unwrap_or(i).to_owned();
+        (false, false, imported.iter().map(local).collect::<Vec<_>>().join(" or "))
+    } else {
+        return;
+    };
+    let p = property.render();
+    for v in values.iter().flat_map(FactValue::members).map(FactValue::edge_target) {
+        let FactValue::Literal { value: rowl::Literal::String { lang, .. }, span } = v else { continue };
+        let msg = match lang {
+            Some(_) if !text => format!("language tag on '{p}': its range is {shown}, expected string or langstring"),
+            None if needs_tag => format!("'{p}' has range langstring: add a language tag ({p}@en \"…\" or \"…\"@en)"),
+            _ => continue,
+        };
+        diags.push(DiagnosticBuilder::error(DiagnosticCode::LANG_TAG_RANGE, msg).span_opt(*span).build());
     }
 }
 
@@ -299,7 +357,7 @@ fn check_edge(
     let declared = || anns.iter().map(|(_, a)| a.name.as_str()).collect::<Vec<_>>().join(", ");
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for a in annotations {
-        let FactAssertion::Property { property, values, span: line } = a else {
+        let FactAssertion::Property { property, values, span: line, .. } = a else {
             let (FactAssertion::Inverse { span, .. } | FactAssertion::TypeHint { span, .. } | FactAssertion::Property { span, .. }) = a;
             let msg = format!("an annotation of `{p}` is `name value`: no `a X` or `is … of` in `[ … ]`");
             diags.push(edge_annotation_error(msg, *span));

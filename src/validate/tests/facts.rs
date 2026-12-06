@@ -330,3 +330,79 @@ fn fact_expr_on_list_field_is_s032() {
     let d = fx("  xs 1 + 2\n");
     assert_eq!(count(&d, "S032"), 1, "{d:?}");
 }
+
+// ── S057 language tag against the range ──────────────────────────────────
+
+const LANG: &str = "\
+concept Dog:
+  has name: string
+  has label: langstring
+  has born: date
+  has tags: list of langstring
+  has nums: set of int
+  has x: (int or string)
+  has owner: Dog
+";
+
+fn lang(facts: &str) -> Vec<Diagnostic> {
+    with_code(&format!("{LANG}{facts}"), DiagnosticCode::LANG_TAG_RANGE)
+}
+
+#[test]
+fn lang_tag_optional_on_string() {
+    assert!(lang("fact d1 a Dog\n  name@fr \"x\"\nfact d2 a Dog\n  name \"x\"\nfact d3 a Dog\n  name \"x\"@fr\n").is_empty());
+}
+
+#[test]
+fn langstring_needs_tag() {
+    let src = format!("{LANG}fact d1 a Dog\n  label \"x\"\n");
+    let d = with_code(&src, DiagnosticCode::LANG_TAG_RANGE);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].message, "'label' has range langstring: add a language tag (label@en \"…\" or \"…\"@en)");
+    assert_eq!(d[0].span.as_ref().unwrap().start.offset, src.find("\"x\"").unwrap());
+    assert!(lang("fact d1 a Dog\n  label@en \"x\"\nfact d2 a Dog\n  label \"x\"@en\n").is_empty());
+}
+
+#[test]
+fn tag_on_other_range() {
+    let d = lang("fact d1 a Dog\n  born \"x\"@fr\n");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].message, "language tag on 'born': its range is date, expected string or langstring");
+}
+
+#[test]
+fn tag_unknown_range_ok() {
+    let ext = format!("prefix <http://xmlns.com/foaf/0.1/> as foaf\n{LANG}fact d1 a Dog\n  foaf:name@fr \"x\"\n");
+    assert!(with_code(&ext, DiagnosticCode::LANG_TAG_RANGE).is_empty());
+    // Undeclared: S004 only.
+    assert!(lang("fact d1 a Dog\n  nick@fr \"x\"\n").is_empty());
+}
+
+#[test]
+fn lang_tag_per_value() {
+    let src = format!("{LANG}fact d1 a Dog\n  label \"a\"@en, \"b\"\n");
+    let d = with_code(&src, DiagnosticCode::LANG_TAG_RANGE);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].span.as_ref().unwrap().start.offset, src.find("\"b\"").unwrap());
+    let l = format!("{LANG}fact d1 a Dog\n  tags list(\"a\"@en, \"b\")\n");
+    assert_eq!(with_code(&l, DiagnosticCode::LANG_TAG_RANGE).len(), 1);
+    assert!(with_code(&l, DiagnosticCode::LIST_VALUE).is_empty(), "no S032 double report");
+    let n = format!("{LANG}fact d1 a Dog\n  nums \"1\"@fr\n");
+    assert_eq!(with_code(&n, DiagnosticCode::LANG_TAG_RANGE).len(), 1);
+    assert!(with_code(&n, DiagnosticCode::LIST_VALUE).is_empty(), "no S032 double report");
+}
+
+#[test]
+fn lang_tag_union_any_text() {
+    assert!(lang("fact d1 a Dog\n  x \"a\"@fr\n").is_empty());
+}
+
+#[test]
+fn langstring_reference_not_checked() {
+    assert!(lang("fact rex a Dog\nfact d1 a Dog\n  label rex\n").is_empty());
+}
+
+#[test]
+fn lang_tag_nested_block() {
+    assert_eq!(lang("fact d1 a Dog\n  owner [ born \"x\"@fr ]\n").len(), 1);
+}

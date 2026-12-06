@@ -273,7 +273,13 @@ fn check(idx: &TypeIndex, t: &Typing, p: PropId, value: AssertedValue, all: &[As
 /// same one, or `int` into `float` (the one widening). The single place for
 /// widening rules: S049 disjointness ([`super::empty`]) reads it too.
 pub(crate) fn primitive_fits(value: PrimitiveKind, target: PrimitiveKind) -> bool {
-    value == target || (value == PrimitiveKind::Int && target == PrimitiveKind::Float)
+    // A tagged literal (`rdf:langString`) fits a `string` range: the SHACL
+    // `string` is `xsd:string or rdf:langString`, the tag optional. An untagged
+    // one does not fit `langstring` (tag required). S049 (`infer/empty.rs`)
+    // reads this too: `string ∩ langstring` is `langstring`, non-empty.
+    value == target
+        || (value == PrimitiveKind::Int && target == PrimitiveKind::Float)
+        || (value == PrimitiveKind::LangString && target == PrimitiveKind::String)
 }
 
 pub(crate) fn value_fits(value: AssertedValue, range: &[ValueType]) -> bool {
@@ -294,6 +300,12 @@ pub(crate) fn value_fits(value: AssertedValue, range: &[ValueType]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn langstring_fits_string_not_reverse() {
+        assert!(primitive_fits(PrimitiveKind::LangString, PrimitiveKind::String));
+        assert!(!primitive_fits(PrimitiveKind::String, PrimitiveKind::LangString));
+    }
     use rowl::{OntologyFile, QualifiedName, parser::parse_ontology};
 
     const FIXTURE: &str = "\

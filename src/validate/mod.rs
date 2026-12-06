@@ -33,6 +33,7 @@
 //! | S049 | Fact typed with a concept that can have no instance | `facts` (concept side: `types.rs`) |
 //! | S053 | `unitdef` whose reference never resolves (unknown / calendar unit, broken reference, cycle) | `temporal_units` |
 //! | S056 | Fact value arithmetic that cannot be computed (division by zero, overflow, string / date operand) | `temporal_units` |
+//! | S057 | Language tag on a fact string value that does not fit the property's range (tag on a non-text range; no tag on a langstring-only range) | `fact_values` |
 //!
 //! S054 / S055 are Agrafe (Form IR) codes, not emitted here.
 //!

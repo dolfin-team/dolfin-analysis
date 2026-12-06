@@ -186,7 +186,7 @@ pub(crate) fn primitive(l: &Literal) -> Option<PrimitiveKind> {
     match l {
         Literal::Int { .. } => Some(PrimitiveKind::Int),
         Literal::Float { .. } => Some(PrimitiveKind::Float),
-        Literal::String { .. } => Some(PrimitiveKind::String),
+        Literal::String { lang, .. } => Some(if lang.is_some() { PrimitiveKind::LangString } else { PrimitiveKind::String }),
         Literal::Boolean { .. } => Some(PrimitiveKind::Boolean),
         Literal::Temporal { kind, .. } => Some(match kind {
             TemporalKind::Date => PrimitiveKind::Date,
