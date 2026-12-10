@@ -116,9 +116,9 @@ dependencies = [
 name = "dolfin-analysis"
 version = "0.1.10"
 dependencies = [
- "dolfin-diagnostic 0.1.9",
+ "dolfin-diagnostic 0.2.0",
  "dolfin-query",
- "dolfin-units 0.1.9",
+ "dolfin-units 0.2.0",
  "nucleo-matcher",
  "rowl 0.2.0",
  "thiserror",
